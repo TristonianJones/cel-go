@@ -14,6 +14,23 @@
 
 // Package runtime provides a CEL evaluation environment which does not depend on the CEL parser,
 // type-checker, or AST optimizer.
+//
+// The runtime plans and evaluates ASTs in the common/ast representation which have been parsed,
+// and optionally type-checked, by a separate process. This is useful for services which only
+// evaluate expressions, as well as for embedders which construct ASTs directly:
+//
+//	env, err := runtime.NewEnv(runtime.Types(&mypb.Request{}))
+//	if err != nil {
+//		return err
+//	}
+//	prg, err := env.Program(checkedAST)
+//	if err != nil {
+//		return err
+//	}
+//	out, _, err := prg.Eval(map[string]any{"request": req})
+//
+// The cel package uses the runtime to plan and evaluate programs, and most runtime options have
+// a cel package equivalent.
 package runtime
 
 import (
@@ -44,6 +61,9 @@ type Env struct {
 
 	costConfig *costConfig
 	costModel  []cost.TrackerOption
+
+	// Program options tied to the environment.
+	progOpts []ProgramOption
 
 	// Flags for copy-on-write behavior with Env.Extend.
 	funcsShared bool
@@ -102,7 +122,38 @@ func defaultRegistry() (*types.Registry, error) {
 	return types.NewRegistry()
 }
 
-// NewCustomEnv creates a runtime environment configured with the provided options.
+var (
+	stdEnvOnce sync.Once
+	stdEnv     *Env
+	stdEnvErr  error
+)
+
+// getStdEnv lazily initializes the standard runtime environment.
+func getStdEnv() (*Env, error) {
+	stdEnvOnce.Do(func() {
+		stdEnv, stdEnvErr = NewCustomEnv(StdLib())
+	})
+	return stdEnv, stdEnvErr
+}
+
+// NewEnv creates a runtime environment with the standard library of CEL function bindings,
+// configured with the provided options.
+//
+// See the EnvOption helper functions for the options that can be used to configure the environment.
+func NewEnv(opts ...EnvOption) (*Env, error) {
+	return newEnv(getStdEnv, opts...)
+}
+
+func newEnv(getStd func() (*Env, error), opts ...EnvOption) (*Env, error) {
+	env, err := getStd()
+	if err != nil {
+		return nil, err
+	}
+	return env.Extend(opts...)
+}
+
+// NewCustomEnv creates a runtime environment without any function bindings, configured with the
+// provided options.
 //
 // See the EnvOption helper functions for the options that can be used to configure the environment.
 func NewCustomEnv(opts ...EnvOption) (*Env, error) {
@@ -166,6 +217,7 @@ func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
 		regexProgramSizeLimit:  e.regexProgramSizeLimit,
 		costConfig:             e.costConfig,
 		costModel:              e.costModel,
+		progOpts:               slices.Clone(e.progOpts),
 		funcsShared:            true,
 		costShared:             true,
 	}
@@ -223,8 +275,17 @@ func (e *Env) ensureMutableCostConfig() {
 //
 // The AST is planned as-is: it is expected to have been parsed, and optionally type-checked,
 // by a separate process.
+//
+// Program options configured on the environment via ProgramOptions are applied before the
+// options provided to this call.
 func (e *Env) Program(a *ast.AST, opts ...ProgramOption) (Program, error) {
-	return newProgram(e, a, opts)
+	optSet := e.progOpts
+	if len(opts) != 0 {
+		optSet = make([]ProgramOption, 0, len(e.progOpts)+len(opts))
+		optSet = append(optSet, e.progOpts...)
+		optSet = append(optSet, opts...)
+	}
+	return newProgram(e, a, optSet)
 }
 
 func (e *Env) initDispatcher() (interpreter.Dispatcher, bool) {

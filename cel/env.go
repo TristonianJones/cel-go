@@ -867,6 +867,44 @@ func (e *Env) TypeProvider() ref.TypeProvider {
 	return e.rt.TypeProvider()
 }
 
+// configureRuntime applies the environment's settings which affect program planning to the
+// runtime environment without copying the registry.
+func (e *Env) configureRuntime() error {
+	regexLimit := e.limits[limitRegexProgramSize]
+	if regexLimit < 0 {
+		regexLimit = 0
+	}
+	var opts []runtime.EnvOption
+	jsonFieldNames := e.HasFeature(featureJSONFieldNames)
+	if jsonFieldNames != e.rt.JSONFieldNames() {
+		opts = append(opts, runtime.JSONFieldNames(jsonFieldNames))
+	}
+	if jsonFieldNames {
+		opts = append(opts, enableRegistryJSONFieldNames)
+	}
+	opts = append(opts,
+		runtime.EnableErrorOnBadPresenceTest(e.HasFeature(featureEnableErrorOnBadPresenceTest)),
+		runtime.RegexProgramSizeLimit(regexLimit),
+	)
+	for _, opt := range opts {
+		if err := e.applyRuntime(opt); err != nil {
+			return err
+		}
+	}
+	e.rt.Container = e.Container
+	return nil
+}
+
+// enableRegistryJSONFieldNames enables JSON field names on the runtime environment's
+// *types.Registry provider, indexing the registry by JSON field name at most once.
+func enableRegistryJSONFieldNames(rt *runtime.Env) (*runtime.Env, error) {
+	reg, isReg := rt.CELTypeProvider().(*types.Registry)
+	if !isReg {
+		return nil, fmt.Errorf("JSONFieldNames() option is only compatible with *types.Registry providers")
+	}
+	return rt, reg.WithJSONFieldNames(true)
+}
+
 // applyRuntime applies a runtime.EnvOption to the environment's runtime configuration.
 //
 // The option must only be applied while the Env is being configured, as the runtime environment
@@ -1052,22 +1090,11 @@ func (e *Env) configure(opts []EnvOption) (*Env, error) {
 		return nil, err
 	}
 
-	// Keep the runtime environment's JSON field name flag in sync with cel.Env without copying
-	// the registry, and enable JSON field names on *types.Registry once all options have run.
-	jsonFieldNames := e.HasFeature(featureJSONFieldNames)
-	if jsonFieldNames != e.rt.JSONFieldNames() {
-		if err := e.applyRuntime(runtime.JSONFieldNames(jsonFieldNames)); err != nil {
-			return nil, err
-		}
-	}
-	if jsonFieldNames {
-		reg, isReg := e.CELTypeProvider().(*types.Registry)
-		if !isReg {
-			return nil, fmt.Errorf("JSONFieldNames() option is only compatible with *types.Registry providers")
-		}
-		if err := reg.WithJSONFieldNames(true); err != nil {
-			return nil, err
-		}
+	// Configure the runtime environment used to plan programs. This is done once all options
+	// have been applied since the runtime settings are derived from the environment's features,
+	// limits, and container.
+	if err := e.configureRuntime(); err != nil {
+		return nil, err
 	}
 
 	// Ensure that the checker init happens eagerly rather than lazily.

@@ -1315,23 +1315,6 @@ func TestEvalRecover(t *testing.T) {
 	}
 }
 
-func TestNilProgram(t *testing.T) {
-	var prg Program = (*prog)(nil)
-
-	if _, _, err := prg.Eval(NoVars()); err == nil || !strings.Contains(err.Error(), "program is nil") {
-		t.Errorf("prg.Eval() got error %v, wanted error containing 'program is nil'", err)
-	}
-
-	if _, _, err := prg.ContextEval(context.Background(), NoVars()); err == nil || !strings.Contains(err.Error(), "program is nil") {
-		t.Errorf("prg.ContextEval() got error %v, wanted error containing 'program is nil'", err)
-	}
-
-	res := <-prg.ConcurrentEval(context.Background(), NoVars())
-	if res.Err == nil || !strings.Contains(res.Err.Error(), "program is nil") {
-		t.Errorf("prg.ConcurrentEval() got error %v, wanted error containing 'program is nil'", res.Err)
-	}
-}
-
 func TestResidualAst(t *testing.T) {
 	env := testEnv(t,
 		Variable("x", IntType),
@@ -2705,6 +2688,60 @@ func TestRegexOptimizer(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRegexProgramSizeLimitUnbounded(t *testing.T) {
+	// A negative limit, like an unset limit, permits regexes of any size.
+	for _, limit := range []int{-1, 0} {
+		env, err := NewEnv(
+			Variable("pattern", StringType),
+			RegexProgramSizeLimit(5),
+		)
+		if err != nil {
+			t.Fatalf("NewEnv() failed: %v", err)
+		}
+		env, err = env.Extend(RegexProgramSizeLimit(limit))
+		if err != nil {
+			t.Fatalf("Extend(RegexProgramSizeLimit(%d)) failed: %v", limit, err)
+		}
+		ast, iss := env.Compile(`"123 abc 456".matches(pattern)`)
+		if iss.Err() != nil {
+			t.Fatalf("Compile() failed: %v", iss.Err())
+		}
+		prg, err := env.Program(ast)
+		if err != nil {
+			t.Fatalf("Program() failed: %v", err)
+		}
+		out, _, err := prg.Eval(map[string]any{"pattern": "(a|b)*[0-9]+"})
+		if err != nil || out != types.True {
+			t.Errorf("RegexProgramSizeLimit(%d) Eval() got (%v, %v), wanted (true, nil)", limit, out, err)
+		}
+	}
+}
+
+func TestOptimizeRegex(t *testing.T) {
+	env, err := NewEnv(Variable("s", StringType))
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	ast, iss := env.Compile(`s.matches('^a+$')`)
+	if iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	prg, err := env.Program(ast, OptimizeRegex(interpreter.MatchesRegexOptimization))
+	if err != nil {
+		t.Fatalf("Program() failed: %v", err)
+	}
+	if out, _, err := prg.Eval(map[string]any{"s": "aaa"}); err != nil || out != types.True {
+		t.Errorf("Eval() got (%v, %v), wanted (true, nil)", out, err)
+	}
+	bad, iss := env.Compile(`s.matches('(')`)
+	if iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	if _, err := env.Program(bad, OptimizeRegex(interpreter.MatchesRegexOptimization)); err == nil {
+		t.Error("Program() with an invalid constant regex succeeded, wanted error")
 	}
 }
 

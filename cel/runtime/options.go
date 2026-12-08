@@ -23,6 +23,7 @@ import (
 	"cel.dev/cel-go/common/containers"
 	"cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/functions"
+	"cel.dev/cel-go/common/stdlib/bindings"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/pb"
 	"cel.dev/cel-go/common/types/ref"
@@ -38,6 +39,11 @@ import (
 
 // EnvOption is a functional interface for configuring the runtime environment.
 type EnvOption func(e *Env) (*Env, error)
+
+// StdLib adds the function bindings for the CEL standard library to the environment.
+func StdLib() EnvOption {
+	return FunctionBindings(bindings.Overloads()...)
+}
 
 // FunctionBindings adds one or more function overload implementations to the environment.
 //
@@ -361,6 +367,15 @@ func CostModelVersion(version uint32) EnvOption {
 		}
 		e.ensureMutableCostConfig()
 		e.costConfig.version = &version
+		return e, nil
+	}
+}
+
+// ProgramOptions configures ProgramOption values which apply to every Program created from the
+// environment.
+func ProgramOptions(opts ...ProgramOption) EnvOption {
+	return func(e *Env) (*Env, error) {
+		e.progOpts = append(e.progOpts, opts...)
 		return e, nil
 	}
 }

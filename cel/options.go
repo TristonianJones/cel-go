@@ -383,24 +383,18 @@ func JSONFieldNames(enabled bool) EnvOption {
 }
 
 // ProgramOption is a functional interface for configuring evaluation bindings and behaviors.
-type ProgramOption func(p *prog) (*prog, error)
+type ProgramOption = runtime.ProgramOption
 
 // CustomDecorator appends an InterpreterDecorator to the program.
 //
 // InterpretableDecorators can be used to inspect, alter, or replace the Program plan.
 func CustomDecorator(dec interpreter.InterpretableDecorator) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.plannerOptions = append(p.plannerOptions, interpreter.CustomDecorator(dec))
-		return p, nil
-	}
+	return runtime.CustomDecorator(dec)
 }
 
 // CustomDecoratorV2 appends an InterpreterDecoratorV2 to the program.
 func CustomDecoratorV2(dec interpreter.InterpretableDecoratorV2) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.plannerOptions = append(p.plannerOptions, interpreter.CustomDecoratorV2(dec))
-		return p, nil
-	}
+	return runtime.CustomDecoratorV2(dec)
 }
 
 // Functions adds function overloads that extend or override the set of CEL built-ins.
@@ -408,12 +402,7 @@ func CustomDecoratorV2(dec interpreter.InterpretableDecoratorV2) ProgramOption {
 // Deprecated: use Function() instead to declare the function, its overload signatures,
 // and the overload implementations.
 func Functions(funcs ...*functions.Overload) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		if err := p.dispatcher.Add(funcs...); err != nil {
-			return nil, err
-		}
-		return p, nil
-	}
+	return runtime.Functions(funcs...)
 }
 
 // Globals sets the global variable values for a given program. These values may be shadowed by
@@ -427,30 +416,14 @@ func Functions(funcs ...*functions.Overload) ProgramOption {
 // permitted, so an error is returned when Globals is applied more than once and more than one of
 // the activations supplies them.
 func Globals(vars any) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		defaultVars, err := NewActivation(vars)
-		if err != nil {
-			return nil, err
-		}
-		if p.defaultVars != nil {
-			defaultVars = interpreter.NewHierarchicalActivation(p.defaultVars, defaultVars)
-		}
-		if _, err := interpreter.FindFunctionActivation(defaultVars); err != nil {
-			return nil, err
-		}
-		p.defaultVars = defaultVars
-		return p, nil
-	}
+	return runtime.Globals(vars)
 }
 
 // OptimizeRegex provides a way to replace the InterpretableCall for regex functions. This can be used
 // to compile regex string constants at program creation time and report any errors and then use the
 // compiled regex for all regex function invocations.
 func OptimizeRegex(regexOptimizations ...*interpreter.RegexOptimization) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.regexOptimizations = append(p.regexOptimizations, regexOptimizations...)
-		return p, nil
-	}
+	return runtime.OptimizeRegex(regexOptimizations...)
 }
 
 // ConfigOptionFactory declares a signature which accepts a configuration element, e.g. env.Extension
@@ -629,21 +602,21 @@ func handleExtendedConfigOption(conf any, optFactories []ConfigOptionFactory) (E
 
 // EvalOption indicates an evaluation option that may affect the evaluation behavior or information
 // in the output result.
-type EvalOption int
+type EvalOption = runtime.EvalOption
 
 const (
 	// OptTrackState will cause the runtime to return an immutable EvalState value in the Result.
-	OptTrackState EvalOption = 1 << iota
+	OptTrackState = runtime.OptTrackState
 
 	// OptExhaustiveEval causes the runtime to disable short-circuits and track state.
-	OptExhaustiveEval EvalOption = 1<<iota | OptTrackState
+	OptExhaustiveEval = runtime.OptExhaustiveEval
 
 	// OptOptimize precomputes functions and operators with constants as arguments at program
 	// creation time. It also pre-compiles regex pattern constants passed to 'matches', reports any compilation errors
 	// at program creation and uses the compiled regex pattern for all 'matches' function invocations.
 	// This flag is useful when the expression will be evaluated repeatedly against
 	// a series of different inputs.
-	OptOptimize EvalOption = 1 << iota
+	OptOptimize = runtime.OptOptimize
 
 	// OptPartialEval enables the evaluation of a partial state where the input data that may be
 	// known to be missing, either as top-level variables, or somewhere within a variable's object
@@ -651,20 +624,20 @@ const (
 	//
 	// By itself, OptPartialEval does not change evaluation behavior unless the input to the
 	// Program Eval() call is created via PartialVars().
-	OptPartialEval EvalOption = 1 << iota
+	OptPartialEval = runtime.OptPartialEval
 
 	// OptTrackCost enables the runtime cost calculation while validation and return cost within evalDetails
 	// cost calculation is available via func ActualCost()
-	OptTrackCost EvalOption = 1 << iota
+	OptTrackCost = runtime.OptTrackCost
 
 	// OptCheckStringFormat enables compile-time checking of string.format calls for syntax/cardinality.
 	//
 	// Deprecated: use ext.StringsValidateFormatCalls() as this option is now a no-op.
-	OptCheckStringFormat EvalOption = 1 << iota
+	OptCheckStringFormat = runtime.OptCheckStringFormat
 
 	// OptTrackMemory enables the runtime peak memory tracking and returns the peak watermark within
 	// evalDetails via func PeakMemory()
-	OptTrackMemory EvalOption = 1 << iota
+	OptTrackMemory = runtime.OptTrackMemory
 
 	// OptTraceIterations tracks state and additionally records, in evaluation order, the start of
 	// each comprehension iteration with its list index or map key, and each observed value with the
@@ -677,43 +650,29 @@ const (
 	//
 	// Tracing is intended for diagnosing an evaluation result, e.g. re-evaluating an input which
 	// failed a policy, and adds overhead proportional to the number of observed values.
-	OptTraceIterations EvalOption = 1<<iota | OptTrackState
+	OptTraceIterations = runtime.OptTraceIterations
 )
 
 // EvalOptions sets one or more evaluation options which may affect the evaluation or Result.
 func EvalOptions(opts ...EvalOption) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		for _, opt := range opts {
-			p.evalOpts |= opt
-		}
-		return p, nil
-	}
+	return runtime.EvalOptions(opts...)
 }
 
 // InterruptCheckFrequency configures the number of iterations within a comprehension to evaluate
 // before checking whether the function evaluation has been interrupted.
 func InterruptCheckFrequency(checkFrequency uint) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.interruptCheckFrequency = checkFrequency
-		return p, nil
-	}
+	return runtime.InterruptCheckFrequency(checkFrequency)
 }
 
 // AsyncCallObserver sets the observer for monitoring asynchronous function calls during ConcurrentEval.
 func AsyncCallObserver(observer async.Observer) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.asyncObserver = observer
-		return p, nil
-	}
+	return runtime.AsyncCallObserver(observer)
 }
 
 // AsyncCompletionBufferSize sets the size of the buffer for the async completion channel.
 // By default, the channel is unbuffered.
 func AsyncCompletionBufferSize(size int) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.asyncCompletionBufferSize = size
-		return p, nil
-	}
+	return runtime.AsyncCompletionBufferSize(size)
 }
 
 // AsyncMaxConcurrency sets the maximum number of concurrently launched async calls during
@@ -724,20 +683,14 @@ func AsyncCompletionBufferSize(size int) ProgramOption {
 // A negative value disables the limiter (unbounded launches) and should only be used when
 // concurrency is bounded by other means.
 func AsyncMaxConcurrency(maxConcurrency int) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.asyncMaxConcurrency = maxConcurrency
-		return p, nil
-	}
+	return runtime.AsyncMaxConcurrency(maxConcurrency)
 }
 
 // ConcurrentDrainStrategy configures the strategy for when to re-evaluate the program
 // during a ConcurrentEval call after receiving asynchronous completion signals.
 // By default, the program re-evaluates immediately after every completion.
 func ConcurrentDrainStrategy(strategy async.DrainStrategy) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.drainStrategy = strategy
-		return p, nil
-	}
+	return runtime.ConcurrentDrainStrategy(strategy)
 }
 
 // BypassAsyncProtection allows for the bypass of hasAsync protection in Eval and ContextEval if present.
@@ -747,10 +700,7 @@ func ConcurrentDrainStrategy(strategy async.DrainStrategy) ProgramOption {
 // synchronous evaluation of expressions that do not actually call asynchronous functions (such as
 // constant validations).
 func BypassAsyncProtection() ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.hasAsync = false
-		return p, nil
-	}
+	return runtime.BypassAsyncProtection()
 }
 
 // CostEstimatorOptions configure type-check time options for estimating expression cost.
@@ -827,19 +777,12 @@ func CostModelVersion(version uint32) EnvOption {
 //
 // Note, CostTrackerOptions is a no-op unless CostTracking is also enabled.
 func CostTrackerOptions(costOpts ...cost.TrackerOption) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.costOptions = append(p.costOptions, costOpts...)
-		return p, nil
-	}
+	return runtime.CostTrackerOptions(costOpts...)
 }
 
 // CostTracking enables cost tracking and registers a ActualCostEstimator that can optionally provide a runtime cost estimate for any function calls.
 func CostTracking(costEstimator cost.ActualCostEstimator) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.callCostEstimator = costEstimator
-		p.evalOpts |= OptTrackCost
-		return p, nil
-	}
+	return runtime.CostTracking(costEstimator)
 }
 
 // MemoryTracking enables peak memory tracking during evaluation with an optional set of
@@ -851,11 +794,7 @@ func CostTracking(costEstimator cost.ActualCostEstimator) ProgramOption {
 // attributes, call results, constructed aggregates, and comprehension results. The peak
 // watermark is available via the EvalDetails.PeakMemory() method.
 func MemoryTracking(memOpts ...types.MemoryTrackerOption) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.memoryOptions = append(p.memoryOptions, memOpts...)
-		p.evalOpts |= OptTrackMemory
-		return p, nil
-	}
+	return runtime.MemoryTracking(memOpts...)
 }
 
 // MemoryLimit enables memory tracking and configures program evaluation to exit early with a
@@ -865,11 +804,7 @@ func MemoryTracking(memOpts ...types.MemoryTrackerOption) ProgramOption {
 // observed during evaluation. It is indicative of memory usage, not CPU usage; see CostLimit
 // for bounding compute.
 func MemoryLimit(memLimit uint32) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.memoryLimit = &memLimit
-		p.evalOpts |= OptTrackMemory
-		return p, nil
-	}
+	return runtime.MemoryLimit(memLimit)
 }
 
 // CostLimit enables cost tracking and sets configures program evaluation to exit early with a
@@ -877,11 +812,7 @@ func MemoryLimit(memLimit uint32) ProgramOption {
 // The CostLimit is a metric that corresponds to the number and estimated expense of operations
 // performed while evaluating an expression. It is indicative of CPU usage, not memory usage.
 func CostLimit(costLimit uint64) ProgramOption {
-	return func(p *prog) (*prog, error) {
-		p.costLimit = &costLimit
-		p.evalOpts |= OptTrackCost
-		return p, nil
-	}
+	return runtime.CostLimit(costLimit)
 }
 
 func fieldToCELType(field protoreflect.FieldDescriptor) (*Type, error) {
@@ -969,40 +900,7 @@ func DeclareContextProto(descriptor protoreflect.MessageDescriptor) EnvOption {
 //
 // Use the types.JSONFieldNames(true) option to populate the context proto vars using the JSON field names.
 func ContextProtoVars(ctx proto.Message, opts ...types.RegistryOption) (Activation, error) {
-	if ctx == nil || !ctx.ProtoReflect().IsValid() {
-		return interpreter.EmptyActivation(), nil
-	}
-	regOpts := []types.RegistryOption{types.ProtoTypeDefs(ctx)}
-	regOpts = append(regOpts, opts...)
-	var ro []any
-	for _, opt := range regOpts {
-		ro = append(ro, opt)
-	}
-	reg, err := types.NewRegistry(ro...)
-	if err != nil {
-		return nil, err
-	}
-	pbRef := ctx.ProtoReflect()
-	typeName := string(pbRef.Descriptor().FullName())
-	fields := pbRef.Descriptor().Fields()
-	vars := make(map[string]any, fields.Len())
-	for i := 0; i < fields.Len(); i++ {
-		field := fields.Get(i)
-		fieldName := field.TextName()
-		if reg.JSONFieldNames() {
-			fieldName = field.JSONName()
-		}
-		sft, found := reg.FindStructFieldType(typeName, fieldName)
-		if !found {
-			return nil, fmt.Errorf("no such field: %s", fieldName)
-		}
-		fieldVal, err := sft.GetFrom(ctx)
-		if err != nil {
-			return nil, err
-		}
-		vars[fieldName] = fieldVal
-	}
-	return NewActivation(vars)
+	return runtime.ContextProtoVars(ctx, opts...)
 }
 
 // EnableMacroCallTracking ensures that call expressions which are replaced by macros
