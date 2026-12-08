@@ -22,6 +22,7 @@ import (
 
 	"cel.dev/cel-go/cel/async"
 	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/overloads"
@@ -36,7 +37,7 @@ type Program interface {
 	//
 	// The vars value may either be an `Activation` or a `map[string]any`.
 	//
-	// If the `OptTrackState` or `OptExhaustiveEval` flags are used, the `details` response will
+	// If the `OptTrackState`, `OptTrackCost` or `OptExhaustiveEval` flags are used, the `details` response will
 	// be non-nil. Given this caveat on `details`, the return state from evaluation will be:
 	//
 	// *  `val`, `details`, `nil` - Successful evaluation of a non-error result.
@@ -151,7 +152,9 @@ type AttributePatternType = interpreter.AttributePattern
 
 // EvalDetails holds additional information observed during the Eval() call.
 type EvalDetails struct {
-	state interpreter.EvalState
+	state       interpreter.EvalState
+	costTracker *cost.Tracker
+	memTracker  *types.MemoryTracker
 }
 
 // State of the evaluation, non-nil if the OptTrackState or OptExhaustiveEval is specified
@@ -163,11 +166,48 @@ func (ed *EvalDetails) State() interpreter.EvalState {
 	return ed.state
 }
 
+// ActualCost returns the tracked cost through the course of execution when `CostTracking` is enabled.
+// Otherwise, returns nil if the cost was not enabled.
+func (ed *EvalDetails) ActualCost() *uint64 {
+	if ed == nil || ed.costTracker == nil {
+		return nil
+	}
+	cost := ed.costTracker.ActualCost()
+	return &cost
+}
+
+// PeakMemory returns the peak memory watermark observed through the course of execution when
+// `MemoryTracking` is enabled. Otherwise, returns nil if memory tracking was not enabled.
+func (ed *EvalDetails) PeakMemory() *uint32 {
+	if ed == nil || ed.memTracker == nil {
+		return nil
+	}
+	peak := ed.memTracker.Peak()
+	return &peak
+}
+
 // EvalResult encapsulates the response from a ConcurrentEval call.
 type EvalResult struct {
 	Val         ref.Val
 	EvalDetails *EvalDetails
 	Err         error
+}
+
+// captureCostTracker records the frame's cost tracker within the evaluation details, allocating
+// the details when cost tracking is enabled and no details have been created yet.
+//
+// The details must be fully populated before they are handed off to the caller, as any mutation
+// after the hand-off would race with the caller's reads.
+func captureCostTracker(det *EvalDetails, frame *interpreter.ExecutionFrame) *EvalDetails {
+	tracker := frame.CostTracker()
+	if tracker == nil {
+		return det
+	}
+	if det == nil {
+		det = &EvalDetails{}
+	}
+	det.costTracker = tracker
+	return det
 }
 
 // prog is the internal implementation of the Program interface.
@@ -188,8 +228,13 @@ type prog struct {
 	regexOptimizations []*interpreter.RegexOptimization
 
 	// Interpretable configured from an Ast and aggregate decorator set based on program options.
-	interpretable interpreter.InterpretableV2
-	observable    *interpreter.ObservableInterpretable
+	interpretable     interpreter.InterpretableV2
+	observable        *interpreter.ObservableInterpretable
+	callCostEstimator cost.ActualCostEstimator
+	costOptions       []cost.TrackerOption
+	costLimit         *uint64
+	memoryOptions     []types.MemoryTrackerOption
+	memoryLimit       *uint32
 
 	// hasAsync indicates the planned expression contains an asynchronous function call, which can
 	// only be resolved by ConcurrentEval.
@@ -237,6 +282,7 @@ func newProgram(e *Env, a *ast.AST, opts []ProgramOption) (Program, error) {
 	p := &prog{
 		Env:            e,
 		plannerOptions: []interpreter.PlannerOption{},
+		costOptions:    []cost.TrackerOption{},
 		drainStrategy:  async.DrainReady(100 * time.Microsecond),
 	}
 
@@ -317,24 +363,73 @@ func newProgram(e *Env, a *ast.AST, opts []ProgramOption) (Program, error) {
 		plannerOptions = append(plannerOptions, interpreter.RegexProgramSizeLimit(limit))
 	}
 
-	// Enable exhaustive eval and state tracking last since they require a factory.
-	if p.evalOpts&(OptExhaustiveEval|OptTrackState) != 0 {
+	// Enable exhaustive eval, state tracking, cost tracking, and memory tracking last since they
+	// require a factory.
+	if p.evalOpts&(OptExhaustiveEval|OptTrackState|OptTrackCost|OptTrackMemory) != 0 {
 		var observers []interpreter.PlannerOption
-		// EvalStateObserver is required for OptExhaustiveEval.
-		if p.evalOpts&OptTraceIterations == OptTraceIterations {
-			observers = append(observers,
-				interpreter.IterationTracing(),
-				interpreter.EvalStateObserver(interpreter.EvalStateFactory(func() interpreter.EvalState {
-					return interpreter.NewTracedEvalState()
-				})))
-		} else {
-			observers = append(observers, interpreter.EvalStateObserver())
+		if p.evalOpts&(OptExhaustiveEval|OptTrackState) != 0 {
+			// EvalStateObserver is required for OptExhaustiveEval.
+			if p.evalOpts&OptTraceIterations == OptTraceIterations {
+				observers = append(observers,
+					interpreter.IterationTracing(),
+					interpreter.EvalStateObserver(interpreter.EvalStateFactory(func() interpreter.EvalState {
+						return interpreter.NewTracedEvalState()
+					})))
+			} else {
+				observers = append(observers, interpreter.EvalStateObserver())
+			}
+		}
+		if p.evalOpts&OptTrackCost == OptTrackCost {
+			trackerOpts := e.costModel
+			costOptCount := len(trackerOpts) + len(p.costOptions) + 1
+			if p.costLimit != nil {
+				costOptCount++
+			}
+			costOpts := make([]cost.TrackerOption, 0, costOptCount)
+			costOpts = append(costOpts, cost.TrackerLimitExceededHandler(func() {
+				panic(interpreter.EvalCancelledError{
+					Cause:   interpreter.CostLimitExceeded,
+					Message: "operation cancelled: actual cost limit exceeded",
+				})
+			}))
+			costOpts = append(costOpts, trackerOpts...)
+			costOpts = append(costOpts, p.costOptions...)
+			if p.costLimit != nil {
+				costOpts = append(costOpts, cost.TrackerLimit(*p.costLimit))
+			}
+			// Creating a new cost tracker for each evaluation causes significant work that
+			// needs to be repeated for each evaluation even though the cost tracker is
+			// mostly read-only once constructed. Therefore it gets constructed
+			// once now and later a cheap clone is used for each evaluation.
+			tracker, err := cost.NewTracker(p.callCostEstimator, costOpts...)
+			if err != nil {
+				return nil, fmt.Errorf("construct cost tracker: %w", err)
+			}
+			trackerFactory := func() (*cost.Tracker, error) {
+				return tracker.Clone()
+			}
+			plannerOptions = append(plannerOptions, interpreter.CostObserver(interpreter.CostTrackerFactory(trackerFactory)))
+		}
+		if p.evalOpts&OptTrackMemory == OptTrackMemory {
+			memOptCount := len(p.memoryOptions)
+			if p.memoryLimit != nil {
+				memOptCount++
+			}
+			memOpts := make([]types.MemoryTrackerOption, 0, memOptCount)
+			memOpts = append(memOpts, p.memoryOptions...)
+			if p.memoryLimit != nil {
+				memOpts = append(memOpts, types.MemoryTrackerLimit(*p.memoryLimit))
+			}
+			memTrackerFactory := func() (*types.MemoryTracker, error) {
+				return types.NewMemoryTracker(memOpts...), nil
+			}
+			observers = append(observers, interpreter.MemoryObserver(interpreter.MemoryTrackerFactory(memTrackerFactory)))
 		}
 		// Enable exhaustive eval over a basic observer since it offers a superset of features.
 		if p.evalOpts&OptExhaustiveEval == OptExhaustiveEval {
 			plannerOptions = append(plannerOptions,
 				append([]interpreter.PlannerOption{interpreter.ExhaustiveEval()}, observers...)...)
-		} else {
+		} else if len(observers) > 0 {
 			plannerOptions = append(plannerOptions, observers...)
 		}
 	}
@@ -376,12 +471,18 @@ func (p *prog) Eval(input any) (out ref.Val, det *EvalDetails, err error) {
 		}
 		mustClose = true
 	}
-	// Configure error recovery for evaluation.
+	// Configure error recovery and details capture for evaluation.
 	defer func() {
+		det = captureCostTracker(det, frame)
 		if r := recover(); r != nil {
 			switch t := r.(type) {
 			case interpreter.EvalCancelledError:
 				err = t
+			case cost.LimitExceededError:
+				err = interpreter.EvalCancelledError{
+					Cause:   interpreter.CostLimitExceeded,
+					Message: t.Message,
+				}
 			default:
 				err = fmt.Errorf("internal error: %v", r)
 			}
@@ -397,6 +498,8 @@ func (p *prog) Eval(input any) (out ref.Val, det *EvalDetails, err error) {
 			switch o := observed.(type) {
 			case interpreter.EvalState:
 				det.state = o
+			case *types.MemoryTracker:
+				det.memTracker = o
 			}
 		})
 	} else {
@@ -520,17 +623,27 @@ func (p *prog) ConcurrentEval(ctx context.Context, input any) <-chan EvalResult 
 		var det *EvalDetails
 		// Ensure concurrent eval handles panic / recovery properly.
 		//
-		// The details are only published here for the panic case. Every normal return path
-		// populates the details and sends them on the result channel itself, and the receiver
-		// may read them as soon as the send completes.
+		// The details are only captured and published here for the panic case. Every normal
+		// return path populates the details and sends them on the result channel itself, and
+		// the receiver may read them as soon as the send completes. Mutating det from this
+		// defer, which runs after the send, would race with those reads.
 		defer func() {
 			r := recover()
 			if r == nil {
 				return
 			}
+			det = captureCostTracker(det, frame)
 			switch t := r.(type) {
 			case interpreter.EvalCancelledError:
 				resCh <- EvalResult{EvalDetails: det, Err: t}
+			case cost.LimitExceededError:
+				resCh <- EvalResult{
+					EvalDetails: det,
+					Err: interpreter.EvalCancelledError{
+						Cause:   interpreter.CostLimitExceeded,
+						Message: t.Message,
+					},
+				}
 			default:
 				resCh <- EvalResult{EvalDetails: det, Err: fmt.Errorf("internal error: %v", r)}
 			}
@@ -550,11 +663,16 @@ func (p *prog) ConcurrentEval(ctx context.Context, input any) <-chan EvalResult 
 					switch o := observed.(type) {
 					case interpreter.EvalState:
 						det.state = o
+					case *types.MemoryTracker:
+						det.memTracker = o
 					}
 				})
 			} else {
 				out = p.interpretable.Exec(frame)
 			}
+			// Capture the cost tracker before the result is published on the channel: once the
+			// send completes the receiver owns the details and they must not be mutated.
+			det = captureCostTracker(det, frame)
 
 			// Communicate errors quickly.
 			if types.IsError(out) {
