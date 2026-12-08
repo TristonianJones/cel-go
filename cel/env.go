@@ -855,6 +855,30 @@ func (e *Env) TypeProvider() ref.TypeProvider {
 	return e.rt.TypeProvider()
 }
 
+// configureRuntime applies the environment's settings which affect program planning to the
+// runtime environment.
+func (e *Env) configureRuntime() error {
+	regexLimit := e.limits[limitRegexProgramSize]
+	if regexLimit < 0 {
+		regexLimit = 0
+	}
+	// The settings are applied through the runtime environment's configuration rather than with
+	// applyRuntime so that lazily applied settings, such as JSON field names, take effect exactly
+	// once, after all options have run.
+	rt, err := e.rt.Extend(
+		// Enable JSON field names if using a proto-based *types.Registry.
+		runtime.JSONFieldNames(e.HasFeature(featureJSONFieldNames)),
+		runtime.EnableErrorOnBadPresenceTest(e.HasFeature(featureEnableErrorOnBadPresenceTest)),
+		runtime.RegexProgramSizeLimit(regexLimit),
+	)
+	if err != nil {
+		return err
+	}
+	rt.Container = e.Container
+	e.rt = rt
+	return nil
+}
+
 // applyRuntime applies a runtime.EnvOption to the environment's runtime configuration.
 //
 // The option must only be applied while the Env is being configured, as the runtime environment
@@ -1041,15 +1065,12 @@ func (e *Env) configure(opts []EnvOption) (*Env, error) {
 		return nil, err
 	}
 
-	// Enable JSON field names if using a proto-based *types.Registry.
-	//
-	// The setting is applied through the runtime environment's configuration rather than with
-	// applyRuntime, so that the registry is re-indexed at most once, after all options have run.
-	rt, err := e.rt.Extend(runtime.JSONFieldNames(e.HasFeature(featureJSONFieldNames)))
-	if err != nil {
+	// Configure the runtime environment used to plan programs. This is done once all options
+	// have been applied since the runtime settings are derived from the environment's features,
+	// limits, and container.
+	if err := e.configureRuntime(); err != nil {
 		return nil, err
 	}
-	e.rt = rt
 
 	// Ensure that the checker init happens eagerly rather than lazily.
 	if e.HasFeature(featureEagerlyValidateDeclarations) {

@@ -1484,6 +1484,32 @@ func TestExtendTypesCopyOnWrite(t *testing.T) {
 	}
 }
 
+func TestJSONFieldNamesDisabledInExtendedEnv(t *testing.T) {
+	parent, err := NewEnv(
+		Types(&proto3pb.TestAllTypes{}),
+		Variable("msg", ObjectType("google.expr.proto3.test.TestAllTypes")),
+		JSONFieldNames(true),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	ast, iss := parent.Compile("msg.singleInt64")
+	if iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	if _, err := parent.Program(ast); err != nil {
+		t.Fatalf("Program() failed: %v", err)
+	}
+	// An extended env which disables JSON field names must not plan an AST which uses them.
+	child, err := parent.Extend(JSONFieldNames(false))
+	if err != nil {
+		t.Fatalf("Extend(JSONFieldNames(false)) failed: %v", err)
+	}
+	if _, err := child.Program(ast); err == nil || !strings.Contains(err.Error(), "json_name") {
+		t.Errorf("Program() in an env with JSONFieldNames(false) got %v, wanted a json_name error", err)
+	}
+}
+
 func TestExtendRuntimeError(t *testing.T) {
 	base, err := NewCustomEnv()
 	if err != nil {
