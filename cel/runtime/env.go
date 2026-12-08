@@ -58,6 +58,7 @@ type Env struct {
 	// dispatcher if functions are unchanged.
 	sharedDispatcher interpreter.Dispatcher
 	dispOnce         sync.Once
+	hasAsync         bool
 }
 
 // NewCustomEnv creates a runtime environment configured with the provided options.
@@ -156,17 +157,21 @@ func (e *Env) Program(a *ast.AST, opts ...ProgramOption) (Program, error) {
 	return newProgram(e, a, opts)
 }
 
-func (e *Env) initDispatcher() interpreter.Dispatcher {
+func (e *Env) initDispatcher() (interpreter.Dispatcher, bool) {
 	e.dispOnce.Do(func() {
 		if e.parent != nil && e.funcsShared {
 			// The dispatcher setup is skipped when the child has mutated the function set.
 			// As the child function set contains a copy of all parent function bindings
 			// by virtue of copy on write semantics.
-			e.sharedDispatcher = e.parent.initDispatcher()
+			e.sharedDispatcher, e.hasAsync = e.parent.initDispatcher()
 			return
 		}
+		hasAsync := false
 		overloads := make([]*functions.Overload, 0, len(e.bindings))
 		for _, b := range e.bindings {
+			if b.Async != nil {
+				hasAsync = true
+			}
 			overloads = append(overloads, b)
 		}
 		d := interpreter.NewDispatcher()
@@ -174,8 +179,9 @@ func (e *Env) initDispatcher() interpreter.Dispatcher {
 		// overload error.
 		_ = d.Add(overloads...)
 		e.sharedDispatcher = d
+		e.hasAsync = hasAsync
 	})
-	return e.sharedDispatcher
+	return e.sharedDispatcher, e.hasAsync
 }
 
 // CELTypeAdapter returns the `types.Adapter` configured for the environment.

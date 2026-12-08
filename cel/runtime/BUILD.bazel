@@ -15,6 +15,7 @@ go_library(
     ],
     importpath = "cel.dev/cel-go/cel/runtime",
     deps = [
+        "//cel/async:go_default_library",
         "//common/ast:go_default_library",
         "//common/containers:go_default_library",
         "//common/functions:go_default_library",
@@ -36,11 +37,13 @@ go_library(
 go_test(
     name = "go_default_test",
     srcs = [
+        "async_test.go",
         "env_test.go",
         "program_test.go",
     ],
     embed = [":go_default_library"],
     deps = [
+        "//cel/async:go_default_library",
         "//common/ast:go_default_library",
         "//common/functions:go_default_library",
         "//common/operators:go_default_library",

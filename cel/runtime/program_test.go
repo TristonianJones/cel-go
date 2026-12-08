@@ -270,7 +270,7 @@ func TestProgramFunctions(t *testing.T) {
 		if err := disp.Add(doubleIt(6)); err != nil {
 			t.Fatalf("disp.Add() failed: %v", err)
 		}
-		if out, _, err := mustProgram(t, env, a, WithDispatcher(disp)).Eval(vars); err != nil || out != types.Int(30) {
+		if out, _, err := mustProgram(t, env, a, WithDispatcher(disp, false)).Eval(vars); err != nil || out != types.Int(30) {
 			t.Errorf("Eval() got (%v, %v), wanted (30, nil)", out, err)
 		}
 	})
