@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"cel.dev/cel-go/cel/async"
 	"cel.dev/cel-go/common/containers"
 	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/common/types"
@@ -314,11 +315,15 @@ type ProgramOption func(p *prog) (*prog, error)
 // WithDispatcher replaces the environment's function bindings with the given dispatcher as the
 // base dispatcher for the program.
 //
+// The hasAsync flag indicates whether the dispatcher contains asynchronous overloads, in which
+// case the program must be evaluated with ConcurrentEval.
+//
 // The dispatcher must not be modified after it is supplied, as it may be shared by all programs
 // which use it. Overloads supplied via the Functions option are layered on top of it.
-func WithDispatcher(disp interpreter.Dispatcher) ProgramOption {
+func WithDispatcher(disp interpreter.Dispatcher, hasAsync bool) ProgramOption {
 	return func(p *prog) (*prog, error) {
 		p.baseDispatcher = disp
+		p.baseHasAsync = hasAsync
 		return p, nil
 	}
 }
@@ -451,6 +456,63 @@ func EvalOptions(opts ...EvalOption) ProgramOption {
 func InterruptCheckFrequency(checkFrequency uint) ProgramOption {
 	return func(p *prog) (*prog, error) {
 		p.interruptCheckFrequency = checkFrequency
+		return p, nil
+	}
+}
+
+// AsyncCallObserver sets the observer for monitoring asynchronous function calls during ConcurrentEval.
+func AsyncCallObserver(observer async.Observer) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.asyncObserver = observer
+		return p, nil
+	}
+}
+
+// AsyncCompletionBufferSize sets the size of the buffer for the async completion channel.
+//
+// By default, the buffer size matches the effective AsyncMaxConcurrency.
+func AsyncCompletionBufferSize(size int) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.asyncCompletionBufferSize = size
+		return p, nil
+	}
+}
+
+// AsyncMaxConcurrency sets the maximum number of concurrently launched async calls during
+// ConcurrentEval. This bounds the number of in-flight async goroutines, so a wide fan-out (such
+// as an async call inside a comprehension over a large list) cannot exhaust memory.
+//
+// A value of 0 (unset) applies a built-in default bound. A positive value sets an explicit bound.
+// A negative value disables the limiter (unbounded launches) and should only be used when
+// concurrency is bounded by other means.
+func AsyncMaxConcurrency(maxConcurrency int) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.asyncMaxConcurrency = maxConcurrency
+		return p, nil
+	}
+}
+
+// ConcurrentDrainStrategy configures the strategy for when to re-evaluate the program
+// during a ConcurrentEval call after receiving asynchronous completion signals.
+//
+// By default, the program waits up to 100 microseconds for additional completions before
+// re-evaluating.
+func ConcurrentDrainStrategy(strategy async.DrainStrategy) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.drainStrategy = strategy
+		return p, nil
+	}
+}
+
+// BypassAsyncProtection allows for the bypass of hasAsync protection in Eval and ContextEval if present.
+//
+// By default, expressions in an environment with asynchronous functions will reject calls to
+// Eval and ContextEval, requiring ConcurrentEval instead. This option bypasses that check, allowing
+// synchronous evaluation of expressions that do not actually call asynchronous functions (such as
+// constant validations).
+func BypassAsyncProtection() ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.bypassAsync = true
 		return p, nil
 	}
 }
