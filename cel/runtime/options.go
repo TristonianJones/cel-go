@@ -21,6 +21,7 @@ import (
 
 	"cel.dev/cel-go/cel/async"
 	"cel.dev/cel-go/common/containers"
+	"cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/pb"
@@ -309,6 +310,61 @@ func RegexProgramSizeLimit(limit int) EnvOption {
 	}
 }
 
+// CostModel configures runtime cost trackers from a set of cost.OverloadModel definitions.
+//
+// Models are validated here because the tracker compiled from a model cannot report a problem
+// once evaluation has begun. See cost.OverloadModel.Validate.
+func CostModel(models ...cost.OverloadModel) EnvOption {
+	return func(e *Env) (*Env, error) {
+		if len(models) == 0 {
+			return e, nil
+		}
+		if err := cost.ValidateOverloadModels(models...); err != nil {
+			return nil, err
+		}
+		e.ensureMutableCostConfig()
+		e.costConfig.models = append(e.costConfig.models, models...)
+		return e, nil
+	}
+}
+
+// CostSizingStrategy configures a SizingStrategy for runtime cost tracking.
+func CostSizingStrategy(strategy cost.SizingStrategy) EnvOption {
+	return func(e *Env) (*Env, error) {
+		if sameSizingStrategy(e.costConfig.strategy, strategy) {
+			return e, nil
+		}
+		e.ensureMutableCostConfig()
+		e.costConfig.strategy = strategy
+		return e, nil
+	}
+}
+
+func sameSizingStrategy(a, b cost.SizingStrategy) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
+}
+
+// CostModelVersion pins runtime cost tracking to a revision of the cost model's rules.
+//
+// The pin applies to the standard models and to any model supplied via CostModel.
+//
+// If this option is not set, the latest cost model version is used. See cost.ModelVersion for
+// the per-revision details.
+func CostModelVersion(version uint32) EnvOption {
+	return func(e *Env) (*Env, error) {
+		if e.costConfig.version != nil && *e.costConfig.version == version {
+			return e, nil
+		}
+		e.ensureMutableCostConfig()
+		e.costConfig.version = &version
+		return e, nil
+	}
+}
+
 // ProgramOption is a functional interface for configuring evaluation bindings and behaviors.
 type ProgramOption func(p *prog) (*prog, error)
 
@@ -417,16 +473,18 @@ const (
 	// Program Eval() call is created via PartialVars().
 	OptPartialEval EvalOption = 1 << iota
 
-	// Reserved for OptTrackCost.
-	_ EvalOption = 1 << iota
+	// OptTrackCost enables the runtime cost calculation while validation and return cost within evalDetails
+	// cost calculation is available via func ActualCost()
+	OptTrackCost EvalOption = 1 << iota
 
 	// OptCheckStringFormat enables compile-time checking of string.format calls for syntax/cardinality.
 	//
 	// Deprecated: use ext.StringsValidateFormatCalls() as this option is now a no-op.
 	OptCheckStringFormat EvalOption = 1 << iota
 
-	// Reserved for OptTrackMemory.
-	_ EvalOption = 1 << iota
+	// OptTrackMemory enables the runtime peak memory tracking and returns the peak watermark within
+	// evalDetails via func PeakMemory()
+	OptTrackMemory EvalOption = 1 << iota
 
 	// OptTraceIterations tracks state and additionally records, in evaluation order, the start of
 	// each comprehension iteration with its list index or map key, and each observed value with the
@@ -513,6 +571,67 @@ func ConcurrentDrainStrategy(strategy async.DrainStrategy) ProgramOption {
 func BypassAsyncProtection() ProgramOption {
 	return func(p *prog) (*prog, error) {
 		p.bypassAsync = true
+		return p, nil
+	}
+}
+
+// CostTrackerOptions configures a set of options for cost-tracking.
+//
+// Note, CostTrackerOptions is a no-op unless CostTracking is also enabled.
+func CostTrackerOptions(costOpts ...cost.TrackerOption) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.costOptions = append(p.costOptions, costOpts...)
+		return p, nil
+	}
+}
+
+// CostTracking enables cost tracking and registers a ActualCostEstimator that can optionally provide a runtime cost estimate for any function calls.
+func CostTracking(costEstimator cost.ActualCostEstimator) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.callCostEstimator = costEstimator
+		p.evalOpts |= OptTrackCost
+		return p, nil
+	}
+}
+
+// MemoryTracking enables peak memory tracking during evaluation with an optional set of
+// types.MemoryTrackerOption values to configure the tracker's size calculator, sample
+// interval, and limit behaviors.
+//
+// Peak memory is measured in aggregate element counts as computed by a types.SizeCalculator
+// and is observed at the points where values materialize during evaluation: resolved
+// attributes, call results, constructed aggregates, and comprehension results. The peak
+// watermark is available via the EvalDetails.PeakMemory() method.
+func MemoryTracking(memOpts ...types.MemoryTrackerOption) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.memoryOptions = append(p.memoryOptions, memOpts...)
+		p.evalOpts |= OptTrackMemory
+		return p, nil
+	}
+}
+
+// MemoryLimit enables memory tracking and configures program evaluation to exit early with a
+// "memory limit exceeded" error if the peak tracked memory exceeds the limit.
+//
+// The MemoryLimit is a metric that corresponds to the aggregate element counts of the values
+// observed during evaluation. It is indicative of memory usage, not CPU usage; see CostLimit
+// for bounding compute.
+func MemoryLimit(memLimit uint32) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.memoryLimit = &memLimit
+		p.evalOpts |= OptTrackMemory
+		return p, nil
+	}
+}
+
+// CostLimit enables cost tracking and sets configures program evaluation to exit early with a
+// "runtime cost limit exceeded" error if the runtime cost exceeds the costLimit.
+// The CostLimit is a metric that corresponds to the number and estimated expense of operations
+// performed while evaluating an expression. It is indicative of CPU usage, not memory usage.
+func CostLimit(costLimit uint64) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.costLimit = &costLimit
+		p.evalOpts |= OptTrackCost
 		return p, nil
 	}
 }
