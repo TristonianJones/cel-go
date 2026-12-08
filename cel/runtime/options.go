@@ -20,9 +20,11 @@ import (
 	"reflect"
 
 	"cel.dev/cel-go/common/containers"
+	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/pb"
 	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/interpreter"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -34,6 +36,21 @@ import (
 
 // EnvOption is a functional interface for configuring the runtime environment.
 type EnvOption func(e *Env) (*Env, error)
+
+// FunctionBindings adds one or more function overload implementations to the environment.
+//
+// An overload with the same Operator as an existing binding replaces it.
+func FunctionBindings(funcs ...*functions.Overload) EnvOption {
+	return func(e *Env) (*Env, error) {
+		e.ensureMutableBindings()
+		for _, fn := range funcs {
+			if fn != nil {
+				e.bindings[fn.Operator] = fn
+			}
+		}
+		return e, nil
+	}
+}
 
 // Container sets the container for resolving variable names. Defaults to an empty container.
 //
@@ -268,4 +285,212 @@ func JSONFieldNames(enabled bool) EnvOption {
 		e.jsonFieldNames = enabled
 		return e, nil
 	}
+}
+
+// EnableErrorOnBadPresenceTest controls whether presence tests (`has()`) on a value which does not
+// support field selection produce an error rather than false.
+func EnableErrorOnBadPresenceTest(enabled bool) EnvOption {
+	return func(e *Env) (*Env, error) {
+		e.errorOnBadPresenceTest = enabled
+		return e, nil
+	}
+}
+
+// RegexProgramSizeLimit caps the maximum regex program plan size permitted for regular expressions.
+// A zero value means unbounded.
+func RegexProgramSizeLimit(limit int) EnvOption {
+	return func(e *Env) (*Env, error) {
+		if limit < 0 {
+			return nil, fmt.Errorf("regex program size limit must be non-negative: %d", limit)
+		}
+		e.regexProgramSizeLimit = limit
+		return e, nil
+	}
+}
+
+// ProgramOption is a functional interface for configuring evaluation bindings and behaviors.
+type ProgramOption func(p *prog) (*prog, error)
+
+// WithDispatcher replaces the environment's function bindings with the given dispatcher as the
+// base dispatcher for the program.
+//
+// The dispatcher must not be modified after it is supplied, as it may be shared by all programs
+// which use it. Overloads supplied via the Functions option are layered on top of it.
+func WithDispatcher(disp interpreter.Dispatcher) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.baseDispatcher = disp
+		return p, nil
+	}
+}
+
+// CustomDecorator appends an InterpreterDecorator to the program.
+//
+// InterpretableDecorators can be used to inspect, alter, or replace the Program plan.
+func CustomDecorator(dec interpreter.InterpretableDecorator) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.plannerOptions = append(p.plannerOptions, interpreter.CustomDecorator(dec))
+		return p, nil
+	}
+}
+
+// CustomDecoratorV2 appends an InterpreterDecoratorV2 to the program.
+func CustomDecoratorV2(dec interpreter.InterpretableDecoratorV2) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.plannerOptions = append(p.plannerOptions, interpreter.CustomDecoratorV2(dec))
+		return p, nil
+	}
+}
+
+// Functions adds function overloads that extend or override the environment's function bindings
+// for a single program.
+func Functions(funcs ...*functions.Overload) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.progFuncs = append(p.progFuncs, funcs...)
+		return p, nil
+	}
+}
+
+// Globals sets the global variable values for a given program. These values may be shadowed by
+// variables with the same name provided to the Eval() call.
+//
+// The vars value may either be an `Activation` instance or a `map[string]any`.
+//
+// The vars value may supply late-bound function implementations, e.g. via FunctionVars, in which
+// case they apply to every evaluation of the program. Only one source of function bindings is
+// permitted, so an error is returned when Globals is applied more than once and more than one of
+// the activations supplies them.
+func Globals(vars any) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		defaultVars, err := NewActivation(vars)
+		if err != nil {
+			return nil, err
+		}
+		if p.defaultVars != nil {
+			defaultVars = interpreter.NewHierarchicalActivation(p.defaultVars, defaultVars)
+		}
+		if _, err := interpreter.FindFunctionActivation(defaultVars); err != nil {
+			return nil, err
+		}
+		p.defaultVars = defaultVars
+		return p, nil
+	}
+}
+
+// OptimizeRegex provides a way to replace the InterpretableCall for regex functions. This can be used
+// to compile regex string constants at program creation time and report any errors and then use the
+// compiled regex for all regex function invocations.
+func OptimizeRegex(regexOptimizations ...*interpreter.RegexOptimization) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.regexOptimizations = append(p.regexOptimizations, regexOptimizations...)
+		return p, nil
+	}
+}
+
+// EvalOption indicates an evaluation option that may affect the evaluation behavior or information
+// in the output result.
+type EvalOption int
+
+const (
+	// OptTrackState will cause the runtime to return an immutable EvalState value in the Result.
+	OptTrackState EvalOption = 1 << iota
+
+	// OptExhaustiveEval causes the runtime to disable short-circuits and track state.
+	OptExhaustiveEval EvalOption = 1<<iota | OptTrackState
+
+	// OptOptimize precomputes functions and operators with constants as arguments at program
+	// creation time. It also pre-compiles regex pattern constants passed to 'matches', reports any compilation errors
+	// at program creation and uses the compiled regex pattern for all 'matches' function invocations.
+	// This flag is useful when the expression will be evaluated repeatedly against
+	// a series of different inputs.
+	OptOptimize EvalOption = 1 << iota
+
+	// OptPartialEval enables the evaluation of a partial state where the input data that may be
+	// known to be missing, either as top-level variables, or somewhere within a variable's object
+	// member graph.
+	//
+	// By itself, OptPartialEval does not change evaluation behavior unless the input to the
+	// Program Eval() call is created via PartialVars().
+	OptPartialEval EvalOption = 1 << iota
+
+	// Reserved for OptTrackCost.
+	_ EvalOption = 1 << iota
+
+	// OptCheckStringFormat enables compile-time checking of string.format calls for syntax/cardinality.
+	//
+	// Deprecated: use ext.StringsValidateFormatCalls() as this option is now a no-op.
+	OptCheckStringFormat EvalOption = 1 << iota
+
+	// Reserved for OptTrackMemory.
+	_ EvalOption = 1 << iota
+
+	// OptTraceIterations tracks state and additionally records, in evaluation order, the start of
+	// each comprehension iteration with its list index or map key, and each observed value with the
+	// iteration in which it was observed.
+	//
+	// The records of the EvalState returned from EvalDetails.State() are available from
+	// interpreter.TraceRecords. Combine with OptExhaustiveEval to observe every iteration rather
+	// than only the iterations evaluated before the result was determined.
+	//
+	// Tracing is intended for diagnosing an evaluation result, e.g. re-evaluating an input which
+	// failed a policy, and adds overhead proportional to the number of observed values.
+	OptTraceIterations EvalOption = 1<<iota | OptTrackState
+)
+
+// EvalOptions sets one or more evaluation options which may affect the evaluation or Result.
+func EvalOptions(opts ...EvalOption) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		for _, opt := range opts {
+			p.evalOpts |= opt
+		}
+		return p, nil
+	}
+}
+
+// InterruptCheckFrequency configures the number of iterations within a comprehension to evaluate
+// before checking whether the function evaluation has been interrupted.
+func InterruptCheckFrequency(checkFrequency uint) ProgramOption {
+	return func(p *prog) (*prog, error) {
+		p.interruptCheckFrequency = checkFrequency
+		return p, nil
+	}
+}
+
+// ContextProtoVars uses the fields of the input proto.Messages as top-level variables within an Activation.
+//
+// Use the types.JSONFieldNames(true) option to populate the context proto vars using the JSON field names.
+func ContextProtoVars(ctx proto.Message, opts ...types.RegistryOption) (Activation, error) {
+	if ctx == nil || !ctx.ProtoReflect().IsValid() {
+		return interpreter.EmptyActivation(), nil
+	}
+	regOpts := []types.RegistryOption{types.ProtoTypeDefs(ctx)}
+	regOpts = append(regOpts, opts...)
+	var ro []any
+	for _, opt := range regOpts {
+		ro = append(ro, opt)
+	}
+	reg, err := types.NewRegistry(ro...)
+	if err != nil {
+		return nil, err
+	}
+	pbRef := ctx.ProtoReflect()
+	typeName := string(pbRef.Descriptor().FullName())
+	fields := pbRef.Descriptor().Fields()
+	vars := make(map[string]any, fields.Len())
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		fieldName := field.TextName()
+		if reg.JSONFieldNames() {
+			fieldName = field.JSONName()
+		}
+		sft, found := reg.FindStructFieldType(typeName, fieldName)
+		if !found {
+			return nil, fmt.Errorf("no such field: %s", fieldName)
+		}
+		fieldVal, err := sft.GetFrom(ctx)
+		if err != nil {
+			return nil, err
+		}
+		vars[fieldName] = fieldVal
+	}
+	return NewActivation(vars)
 }

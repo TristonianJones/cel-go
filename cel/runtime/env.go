@@ -18,10 +18,15 @@ package runtime
 
 import (
 	"fmt"
+	"maps"
+	"sync"
 
+	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/containers"
+	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/interpreter"
 )
 
 // Env encapsulates the runtime context necessary to plan and evaluate CEL ASTs.
@@ -29,8 +34,24 @@ type Env struct {
 	Container *containers.Container
 	adapter   types.Adapter
 	provider  types.Provider
+	bindings  map[string]*functions.Overload
 
-	jsonFieldNames bool
+	jsonFieldNames         bool
+	errorOnBadPresenceTest bool
+	regexProgramSizeLimit  int
+
+	// Flags for copy-on-write behavior with Env.Extend.
+	funcsShared bool
+
+	parent *Env
+
+	// sharedDispatcher caches a dispatcher populated with the env's function
+	// bindings, built once and reused across every Program() constructed from
+	// this env. It is read-only after construction; each Program layers a thin
+	// child over it for per-program Functions(). Extended envs reuse the parent's
+	// dispatcher if functions are unchanged.
+	sharedDispatcher interpreter.Dispatcher
+	dispOnce         sync.Once
 }
 
 func defaultRegistry() (*types.Registry, error) {
@@ -53,6 +74,7 @@ func newCustomEnv(newReg func() (*types.Registry, error), opts ...EnvOption) (*E
 		Container: containers.DefaultContainer,
 		adapter:   registry,
 		provider:  registry,
+		bindings:  map[string]*functions.Overload{},
 	}).configure(opts)
 }
 
@@ -89,10 +111,15 @@ func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
 	}
 
 	ext := &Env{
-		Container:      e.Container,
-		adapter:        adapter,
-		provider:       provider,
-		jsonFieldNames: e.jsonFieldNames,
+		parent:                 e,
+		Container:              e.Container,
+		adapter:                adapter,
+		provider:               provider,
+		bindings:               e.bindings,
+		jsonFieldNames:         e.jsonFieldNames,
+		errorOnBadPresenceTest: e.errorOnBadPresenceTest,
+		regexProgramSizeLimit:  e.regexProgramSizeLimit,
+		funcsShared:            true,
 	}
 	return ext.configure(opts)
 }
@@ -122,6 +149,43 @@ func (e *Env) configure(opts []EnvOption) (*Env, error) {
 // JSONFieldNames reports whether JSON field names are enabled on the environment.
 func (e *Env) JSONFieldNames() bool {
 	return e.jsonFieldNames
+}
+
+func (e *Env) ensureMutableBindings() {
+	if e.funcsShared {
+		e.bindings = maps.Clone(e.bindings)
+		e.funcsShared = false
+	}
+}
+
+// Program generates an evaluable instance of the AST within the runtime environment.
+//
+// The AST is planned as-is: it is expected to have been parsed, and optionally type-checked,
+// by a separate process.
+func (e *Env) Program(a *ast.AST, opts ...ProgramOption) (Program, error) {
+	return newProgram(e, a, opts)
+}
+
+func (e *Env) initDispatcher() interpreter.Dispatcher {
+	e.dispOnce.Do(func() {
+		if e.parent != nil && e.funcsShared {
+			// The dispatcher setup is skipped when the child has mutated the function set.
+			// As the child function set contains a copy of all parent function bindings
+			// by virtue of copy on write semantics.
+			e.sharedDispatcher = e.parent.initDispatcher()
+			return
+		}
+		overloads := make([]*functions.Overload, 0, len(e.bindings))
+		for _, b := range e.bindings {
+			overloads = append(overloads, b)
+		}
+		d := interpreter.NewDispatcher()
+		// The bindings are keyed by operator, so adding them cannot fail with a duplicate
+		// overload error.
+		_ = d.Add(overloads...)
+		e.sharedDispatcher = d
+	})
+	return e.sharedDispatcher
 }
 
 // CELTypeAdapter returns the `types.Adapter` configured for the environment.
