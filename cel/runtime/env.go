@@ -23,10 +23,12 @@ package runtime
 import (
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 
 	"cel.dev/cel-go/cel/typeenv"
 	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/functions"
 	"cel.dev/cel-go/interpreter"
 )
@@ -39,8 +41,12 @@ type Env struct {
 	errorOnBadPresenceTest bool
 	regexProgramSizeLimit  int
 
+	costConfig *costConfig
+	costModel  []cost.TrackerOption
+
 	// Flags for copy-on-write behavior with Env.Extend.
 	funcsShared bool
+	costShared  bool
 
 	parent *Env
 
@@ -52,6 +58,43 @@ type Env struct {
 	sharedDispatcher interpreter.Dispatcher
 	dispOnce         sync.Once
 	hasAsync         bool
+}
+
+// costConfig accumulates the cost options while the environment is configured. Env.configure
+// builds the environment's cost tracker options from it once the options have run; it is kept
+// only so that Env.Extend can configure a copy.
+type costConfig struct {
+	strategy cost.SizingStrategy
+	models   []cost.OverloadModel
+
+	// version pins the cost model revision used for tracking.
+	//
+	// A pointer rather than a value because version 0 is a meaningful pin, so the
+	// nil case is the only way to express "caller did not ask for a revision".
+	version *uint32
+}
+
+func (c *costConfig) copy() *costConfig {
+	return &costConfig{
+		strategy: c.strategy,
+		models:   slices.Clone(c.models),
+		version:  c.version,
+	}
+}
+
+// buildTrackerOptions derives the cost tracker options from the configuration.
+func (c *costConfig) buildTrackerOptions() []cost.TrackerOption {
+	var opts []cost.TrackerOption
+	if len(c.models) > 0 {
+		opts = append(opts, cost.Model(c.models...))
+	}
+	if c.strategy != nil {
+		opts = append(opts, cost.WithSizingStrategy(c.strategy))
+	}
+	if c.version != nil {
+		opts = append(opts, cost.ModelVersion(*c.version))
+	}
+	return opts
 }
 
 // defaultTypeEnv returns a sealed type environment with the default types.
@@ -74,7 +117,8 @@ func NewCustomEnv(opts ...EnvOption) (*Env, error) {
 
 func newCustomEnv(newTypes func() (*typeenv.Env, error), opts ...EnvOption) (*Env, error) {
 	e, err := (&Env{
-		bindings: map[string]*functions.Overload{},
+		bindings:   map[string]*functions.Overload{},
+		costConfig: &costConfig{},
 	}).configure(opts)
 	if err != nil {
 		return nil, err
@@ -98,7 +142,10 @@ func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
 		bindings:               e.bindings,
 		errorOnBadPresenceTest: e.errorOnBadPresenceTest,
 		regexProgramSizeLimit:  e.regexProgramSizeLimit,
+		costConfig:             e.costConfig,
+		costModel:              e.costModel,
 		funcsShared:            true,
+		costShared:             true,
 	}
 	return ext.configure(opts)
 }
@@ -115,6 +162,12 @@ func (e *Env) configure(opts []EnvOption) (*Env, error) {
 			return nil, err
 		}
 	}
+	// If the cost configuration is not shared with a parent environment by way of Extend(),
+	// then build the cost tracker options; otherwise, they have already been built and no
+	// change to the configuration was made.
+	if !e.costShared {
+		e.costModel = e.costConfig.buildTrackerOptions()
+	}
 	return e, nil
 }
 
@@ -127,6 +180,13 @@ func (e *Env) ensureMutableBindings() {
 	if e.funcsShared {
 		e.bindings = maps.Clone(e.bindings)
 		e.funcsShared = false
+	}
+}
+
+func (e *Env) ensureMutableCostConfig() {
+	if e.costShared {
+		e.costConfig = e.costConfig.copy()
+		e.costShared = false
 	}
 }
 
