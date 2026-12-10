@@ -368,7 +368,9 @@ func (e *Env) ToConfig(name string) (*env.Config, error) {
 	// Serialize validators
 	for _, val := range e.Validators() {
 		// Only add configurable validators to the env.Config as all others are
-		// expected to be implicitly enabled via extension libraries.
+		// expected to be implicitly enabled via extension libraries. The default nesting
+		// limit validators are included so the limits in effect are recorded explicitly
+		// and remain stable if the defaults change in a future release.
 		if confVal, ok := val.(ConfigurableASTValidator); ok {
 			conf.AddValidators(confVal.ToConfig())
 		}
@@ -461,7 +463,7 @@ func NewCustomEnv(opts ...EnvOption) (*Env, error) {
 		appliedFeatures: map[int]bool{},
 		limits:          map[limitID]int{},
 		libraries:       map[string]SingletonLibrary{},
-		validators:      []ASTValidator{},
+		validators:      defaultValidators(),
 		progOpts:        []ProgramOption{},
 		costOptions:     []cost.Option{},
 		costConfig:      &costConfig{},

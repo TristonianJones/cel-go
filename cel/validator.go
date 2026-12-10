@@ -44,7 +44,36 @@ const (
 	// comprised of a variety of types which correspond to the types expected by the format control
 	// clauses; however, all other uses of a mixed element type list, would be unexpected.
 	HomogeneousAggregateLiteralExemptFunctions = homogeneousValidatorName + ".exempt"
+
+	// DefaultComprehensionNestingLimit is the comprehension nesting limit configured by default on
+	// all environments created with NewEnv or NewCustomEnv. Comprehensions with an empty iteration
+	// range, such as cel.bind(), do not count toward the limit.
+	//
+	// Override it with ASTValidators(ValidateComprehensionNestingLimit(n)) when creating or
+	// extending an environment. Setting a limit of -1 disables the check and restores the behavior
+	// prior to the introduction of this default; however, setting an explicit limit is strongly
+	// encouraged as deeply nested comprehensions can take high polynomial time to evaluate.
+	//
+	// The default of 4 accommodates the deeper comprehension nesting seen in practice in
+	// Kubernetes validation rules.
+	DefaultComprehensionNestingLimit = 4
+
+	// DefaultBindNestingLimit is the cel.bind() nesting limit configured by default on all
+	// environments created with NewEnv or NewCustomEnv.
+	//
+	// Override it with ASTValidators(ValidateBindNestingLimit(n)) when creating or extending an
+	// environment. Setting a limit of -1 disables the check and restores the behavior prior to the
+	// introduction of this default; however, setting an explicit limit is strongly encouraged.
+	DefaultBindNestingLimit = 5
 )
+
+// defaultValidators returns the ASTValidators configured on every new environment.
+func defaultValidators() []ASTValidator {
+	return []ASTValidator{
+		ValidateComprehensionNestingLimit(DefaultComprehensionNestingLimit),
+		ValidateBindNestingLimit(DefaultBindNestingLimit),
+	}
+}
 
 var (
 	astValidatorFactoriesOnce sync.Once
@@ -255,6 +284,10 @@ func ValidateHomogeneousAggregateLiterals() ASTValidator {
 // Note, this limit does not apply to comprehensions with an empty iteration range, as these comprehensions have
 // no actual looping cost. The cel.bind() utilizes the comprehension structure to perform local variable
 // assignments and supplies an empty iteration range, so they won't count against the nesting limit either.
+//
+// A limit of -1 (or any negative value) disables the check, while a limit of zero disallows
+// comprehensions entirely.
+// Environments are configured with DefaultComprehensionNestingLimit unless overridden.
 func ValidateComprehensionNestingLimit(limit int) ASTValidator {
 	return nestingLimitValidator{limit: limit}
 }
@@ -262,6 +295,10 @@ func ValidateComprehensionNestingLimit(limit int) ASTValidator {
 // ValidateBindNestingLimit ensures that cel.bind() macro nesting does not exceed the specified limit.
 //
 // This validator can be useful for preventing arbitrarily nested cel.bind() macro calls.
+//
+// A limit of -1 (or any negative value) disables the check, while a limit of zero disallows
+// cel.bind() entirely.
+// Environments are configured with DefaultBindNestingLimit unless overridden.
 func ValidateBindNestingLimit(limit int) ASTValidator {
 	return bindNestingLimitValidator{limit: limit}
 }
@@ -465,6 +502,9 @@ func (v nestingLimitValidator) ToConfig() *env.Validator {
 
 // Validate implements the ASTValidator interface method.
 func (v nestingLimitValidator) Validate(e *Env, _ ValidatorConfig, a *ast.AST, iss *Issues) {
+	if v.limit < 0 {
+		return
+	}
 	root := ast.NavigateAST(a)
 	comprehensions := ast.MatchDescendants(root, ast.KindMatcher(ast.ComprehensionKind))
 	if len(comprehensions) <= v.limit {
@@ -528,6 +568,9 @@ func (v regexProgramSizeLimitValidator) ToConfig() *env.Validator {
 
 // Validate implements the ASTValidator interface method.
 func (v bindNestingLimitValidator) Validate(e *Env, _ ValidatorConfig, a *ast.AST, iss *Issues) {
+	if v.limit < 0 {
+		return
+	}
 	root := ast.NavigateAST(a)
 	comprehensions := ast.MatchDescendants(root, ast.KindMatcher(ast.ComprehensionKind))
 	var celBinds []ast.NavigableExpr

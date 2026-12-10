@@ -430,7 +430,8 @@ func TestBindingsMemoryLimitAmplification(t *testing.T) {
 	// exceeds the 1M limit. Since sizing walks shared references without materializing the
 	// logical value, the Go-native allocations stay flat (~20KB) regardless of the
 	// calculator budgets — the flat allocation bound below asserts exactly that.
-	env, err := cel.NewEnv(Bindings())
+	// The deep cel.bind() nesting is intentional, so the default bind nesting limit is disabled.
+	env, err := cel.NewEnv(Bindings(), cel.ASTValidators(cel.ValidateBindNestingLimit(-1)))
 	if err != nil {
 		t.Fatalf("cel.NewEnv(Bindings()) failed: %v", err)
 	}
@@ -508,7 +509,9 @@ func TestBindingsMemoryLimitStringConcat(t *testing.T) {
 	// A 1MiB input string doubled per bind level. The doublings rapidly exceed the 1M unit
 	// memory limit, so evaluation must terminate while the bound values are still being
 	// constructed; unchecked, the doublings would allocate ~510MiB cumulative through a8.
-	env, err := cel.NewEnv(Bindings(), cel.Variable("s", cel.StringType))
+	// The deep cel.bind() nesting is intentional, so the default bind nesting limit is disabled.
+	env, err := cel.NewEnv(Bindings(), cel.Variable("s", cel.StringType),
+		cel.ASTValidators(cel.ValidateBindNestingLimit(-1)))
 	if err != nil {
 		t.Fatalf("cel.NewEnv(Bindings()) failed: %v", err)
 	}
@@ -575,7 +578,8 @@ func TestBindingsMemoryLimitStringConcat(t *testing.T) {
 }
 
 func BenchmarkBindingsMemoryAmplification(b *testing.B) {
-	env, err := cel.NewEnv(Bindings())
+	// The deep cel.bind() nesting is intentional, so the default bind nesting limit is disabled.
+	env, err := cel.NewEnv(Bindings(), cel.ASTValidators(cel.ValidateBindNestingLimit(-1)))
 	if err != nil {
 		b.Fatalf("cel.NewEnv(Bindings()) failed: %v", err)
 	}

@@ -795,15 +795,75 @@ func TestOverrideValidatorPreservesOrder(t *testing.T) {
 		t.Fatalf("Extend() failed: %v", err)
 	}
 
+	// The default nesting limit validators come first; overriding the comprehension nesting
+	// limit replaces the default in place.
 	validators := env2.Validators()
-	if len(validators) != 3 {
-		t.Fatalf("got %d validators, wanted 3", len(validators))
+	wantNames := []string{v2.Name(), bindNestingLimitValidatorName, v1.Name(), v3.Name()}
+	if len(validators) != len(wantNames) {
+		t.Fatalf("got %d validators, wanted %d", len(validators), len(wantNames))
 	}
-	if validators[0].Name() != v1.Name() || validators[1].Name() != v2.Name() || validators[2].Name() != v3.Name() {
-		t.Fatalf("validator order or names unexpected: %v, %v, %v", validators[0].Name(), validators[1].Name(), validators[2].Name())
+	for i, want := range wantNames {
+		if validators[i].Name() != want {
+			t.Errorf("validators[%d].Name() got %q, wanted %q", i, validators[i].Name(), want)
+		}
 	}
-	if val, ok := validators[1].(nestingLimitValidator); !ok || val.limit != 5 {
-		t.Fatalf("expected overridden nesting limit validator with limit 5, got %v", validators[1])
+	if val, ok := validators[0].(nestingLimitValidator); !ok || val.limit != 5 {
+		t.Fatalf("expected overridden nesting limit validator with limit 5, got %v", validators[0])
+	}
+}
+
+func TestDefaultNestingLimitsCustomEnv(t *testing.T) {
+	e, err := NewCustomEnv()
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	var names []string
+	for _, v := range e.Validators() {
+		names = append(names, v.Name())
+	}
+	want := []string{nestingLimitValidatorName, bindNestingLimitValidatorName}
+	if !reflect.DeepEqual(names, want) {
+		t.Errorf("NewCustomEnv().Validators() got %v, wanted %v", names, want)
+	}
+}
+
+func TestDefaultNestingLimitsToConfig(t *testing.T) {
+	e, err := NewEnv()
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	conf, err := e.ToConfig("defaults")
+	if err != nil {
+		t.Fatalf("ToConfig() failed: %v", err)
+	}
+	// The default limits are serialized explicitly so that a config records the limits in effect,
+	// and an environment loaded from it keeps them even if the defaults change.
+	want := []*celenv.Validator{
+		celenv.NewValidator(bindNestingLimitValidatorName).
+			SetConfig(map[string]any{"limit": DefaultBindNestingLimit}),
+		celenv.NewValidator(nestingLimitValidatorName).
+			SetConfig(map[string]any{"limit": DefaultComprehensionNestingLimit}),
+	}
+	if !reflect.DeepEqual(conf.Validators, want) {
+		t.Errorf("ToConfig() validators got %v, wanted %v", conf.Validators, want)
+	}
+
+	// A disabled limit must round-trip through the config.
+	e, err = e.Extend(ASTValidators(ValidateComprehensionNestingLimit(-1)))
+	if err != nil {
+		t.Fatalf("Extend() failed: %v", err)
+	}
+	conf, err = e.ToConfig("disabled")
+	if err != nil {
+		t.Fatalf("ToConfig() failed: %v", err)
+	}
+	e2, err := NewEnv(FromConfig(conf))
+	if err != nil {
+		t.Fatalf("NewEnv(FromConfig()) failed: %v", err)
+	}
+	expr := "[1].all(a, [1].all(b, [1].all(c, [1].all(d, [1].all(e, [1].all(f, true))))))"
+	if _, iss := e2.Compile(expr); iss.Err() != nil {
+		t.Errorf("Compile(%q) failed after config round-trip: %v", expr, iss.Err())
 	}
 }
 

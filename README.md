@@ -255,6 +255,61 @@ Checking is an optional, but strongly suggested step in CEL expression
 validation. It is sufficient in some cases to simply parse and rely on the
 runtime bindings and error handling to do the right thing.
 
+### Why does my expression fail with a nesting limit error?
+
+Every environment created with `cel.NewEnv` or `cel.NewCustomEnv` limits
+how deeply comprehensions and `cel.bind()` calls may nest. Expressions which
+exceed a limit fail to compile.
+
+| Limit | Default | Validator |
+|-------|---------|-----------|
+| Comprehension nesting | 4 | `cel.ValidateComprehensionNestingLimit` |
+| `cel.bind()` nesting | 5 | `cel.ValidateBindNestingLimit` |
+
+Comprehensions with an empty iteration range, such as those produced by
+`cel.bind()`, do not count toward the comprehension nesting limit.
+
+To use a different limit, set it when creating the environment or when calling
+`Env.Extend`:
+
+```go
+env, err := cel.NewEnv(
+    cel.ASTValidators(
+        cel.ValidateComprehensionNestingLimit(2),
+        cel.ValidateBindNestingLimit(8),
+    ),
+)
+```
+
+A limit of `-1` turns the check off, and a limit of `0` rejects the construct
+entirely. **Breaking change:** before these defaults, there was no nesting
+limit. To keep that behavior, set both limits to `-1`:
+
+```go
+env, err := cel.NewEnv(
+    cel.ASTValidators(
+        cel.ValidateComprehensionNestingLimit(-1),
+        cel.ValidateBindNestingLimit(-1),
+    ),
+)
+```
+
+Turning the limits off should be a temporary measure. Nested comprehensions
+can take high polynomial time to evaluate, so we strongly encourage setting a
+limit which fits your expressions.
+
+The limits can also be set in an environment configuration file:
+
+```yaml
+validators:
+  - name: cel.validator.comprehension_nesting_limit
+    config:
+      limit: 2
+  - name: cel.validator.bind_nesting_limit
+    config:
+      limit: -1
+```
+
 ### Where can I learn more about the language?
 
 * See the [CEL Spec][1] for the specification and conformance test suite.
