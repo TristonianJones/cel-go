@@ -505,36 +505,8 @@ func (v nestingLimitValidator) Validate(e *Env, _ ValidatorConfig, a *ast.AST, i
 	if v.limit < 0 {
 		return
 	}
-	root := ast.NavigateAST(a)
-	comprehensions := ast.MatchDescendants(root, ast.KindMatcher(ast.ComprehensionKind))
-	if len(comprehensions) <= v.limit {
-		return
-	}
-	for _, comp := range comprehensions {
-		count := 0
-		e := comp
-		hasParent := true
-		for hasParent {
-			// When the expression is not a comprehension, continue to the next ancestor.
-			if e.Kind() != ast.ComprehensionKind {
-				e, hasParent = e.Parent()
-				continue
-			}
-			// When the comprehension has an empty range, continue to the next ancestor
-			// as this comprehension does not have any associated cost.
-			if isEmptyRangeComprehension(e) {
-				e, hasParent = e.Parent()
-				continue
-			}
-			// Otherwise check the nesting limit.
-			count++
-			if count > v.limit {
-				iss.ReportErrorAtID(comp.ID(), "comprehension exceeds nesting limit")
-				break
-			}
-			e, hasParent = e.Parent()
-		}
-	}
+	w := nestingWalker{limit: v.limit, iss: iss}
+	w.walk(a.Expr(), 0)
 }
 
 type bindNestingLimitValidator struct {
@@ -571,30 +543,76 @@ func (v bindNestingLimitValidator) Validate(e *Env, _ ValidatorConfig, a *ast.AS
 	if v.limit < 0 {
 		return
 	}
-	root := ast.NavigateAST(a)
-	comprehensions := ast.MatchDescendants(root, ast.KindMatcher(ast.ComprehensionKind))
-	var celBinds []ast.NavigableExpr
-	for _, comp := range comprehensions {
-		if isCelBind(comp) {
-			celBinds = append(celBinds, comp)
+	w := nestingWalker{limit: v.limit, binds: true, iss: iss}
+	w.walk(a.Expr(), 0)
+}
+
+// nestingWalker enforces a nesting limit on comprehensions with a single walk over the plain
+// expression tree, tracking the nesting depth as it descends. Unlike ast.NavigateAST, the walk
+// allocates nothing unless the limit is exceeded.
+//
+// When binds is false, the walker counts comprehensions with a non-empty iteration range and
+// reports every comprehension, of any kind, nested beyond the limit. When binds is true, it counts
+// cel.bind() calls and reports only cel.bind() calls nested beyond the limit.
+//
+// Errors are reported in post-order, children before parents, matching ast.MatchDescendants.
+type nestingWalker struct {
+	limit int
+	binds bool
+	iss   *Issues
+}
+
+func (w *nestingWalker) walk(e ast.Expr, depth int) {
+	switch e.Kind() {
+	case ast.CallKind:
+		c := e.AsCall()
+		if c.IsMemberFunction() {
+			w.walk(c.Target(), depth)
 		}
-	}
-	if len(celBinds) <= v.limit {
-		return
-	}
-	for _, comp := range celBinds {
-		count := 0
-		e := comp
-		hasParent := true
-		for hasParent {
-			if isCelBind(e) {
-				count++
-				if count > v.limit {
-					iss.ReportErrorAtID(comp.ID(), "cel.bind exceeds nesting limit")
-					break
-				}
+		for _, arg := range c.Args() {
+			w.walk(arg, depth)
+		}
+	case ast.ComprehensionKind:
+		var report bool
+		if w.binds {
+			report = isCelBind(e)
+			if report {
+				depth++
 			}
-			e, hasParent = e.Parent()
+		} else {
+			report = true
+			if !isEmptyRangeComprehension(e) {
+				depth++
+			}
+		}
+		c := e.AsComprehension()
+		w.walk(c.IterRange(), depth)
+		w.walk(c.AccuInit(), depth)
+		w.walk(c.LoopCondition(), depth)
+		w.walk(c.LoopStep(), depth)
+		w.walk(c.Result(), depth)
+		if report && depth > w.limit {
+			if w.binds {
+				w.iss.ReportErrorAtID(e.ID(), "cel.bind exceeds nesting limit")
+			} else {
+				w.iss.ReportErrorAtID(e.ID(), "comprehension exceeds nesting limit")
+			}
+		}
+	case ast.ListKind:
+		for _, elem := range e.AsList().Elements() {
+			w.walk(elem, depth)
+		}
+	case ast.MapKind:
+		for _, entry := range e.AsMap().Entries() {
+			me := entry.AsMapEntry()
+			w.walk(me.Key(), depth)
+			w.walk(me.Value(), depth)
+		}
+	case ast.SelectKind:
+		w.walk(e.AsSelect().Operand(), depth)
+	case ast.StructKind:
+		for _, field := range e.AsStruct().Fields() {
+			w.walk(field.AsStructField().Value(), depth)
 		}
 	}
 }
@@ -640,7 +658,7 @@ func (v regexProgramSizeLimitValidator) Validate(e *Env, _ ValidatorConfig, a *a
 	}
 }
 
-func isEmptyRangeComprehension(e ast.NavigableExpr) bool {
+func isEmptyRangeComprehension(e ast.Expr) bool {
 	if e.Kind() != ast.ComprehensionKind {
 		return false
 	}
@@ -648,7 +666,7 @@ func isEmptyRangeComprehension(e ast.NavigableExpr) bool {
 	return iterRange.Kind() == ast.ListKind && iterRange.AsList().Size() == 0
 }
 
-func isCelBind(e ast.NavigableExpr) bool {
+func isCelBind(e ast.Expr) bool {
 	if !isEmptyRangeComprehension(e) {
 		return false
 	}
