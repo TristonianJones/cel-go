@@ -25,7 +25,11 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	descpb "google.golang.org/protobuf/types/descriptorpb"
 )
 
 // TypeEnvOption is a functional interface for configuring a type environment.
@@ -92,7 +96,7 @@ func WithContainer(cont *containers.Container) TypeEnvOption {
 // caller's registry. Passing the same *types.Registry to both CustomTypeAdapter and
 // CustomTypeProvider shares a single copy.
 //
-// Note: This option must be specified before the Types option when used together.
+// Note: This option must be specified before the Types and TypeDescs options when used together.
 func CustomTypeAdapter(adapter types.Adapter) TypeEnvOption {
 	return option(func(e *Env) error {
 		if adapter == nil {
@@ -112,7 +116,7 @@ func CustomTypeAdapter(adapter types.Adapter) TypeEnvOption {
 // caller's registry. Passing the same *types.Registry to both CustomTypeAdapter and
 // CustomTypeProvider shares a single copy.
 //
-// Note: This option must be specified before the Types option when used together.
+// Note: This option must be specified before the Types and TypeDescs options when used together.
 func CustomTypeProvider(provider types.Provider) TypeEnvOption {
 	return option(func(e *Env) error {
 		if provider == nil {
@@ -215,6 +219,84 @@ func Types(addTypes ...any) TypeEnvOption {
 		}
 		return nil
 	})
+}
+
+// TypeDescs adds type declarations from any protoreflect.FileDescriptor, protoregistry.Files,
+// google.protobuf.FileDescriptorProto or google.protobuf.FileDescriptorSet provided.
+//
+// Note that messages instantiated from these descriptors will be *dynamicpb.Message values
+// rather than the concrete message type.
+//
+// TypeDescs are hermetic to a single Env object, but may be copied to other Env values via
+// extension or by re-using the same TypeEnvOption with another NewEnv() call.
+func TypeDescs(descs ...any) TypeEnvOption {
+	return option(func(e *Env) error {
+		reg, isReg := e.provider.(protoTypeRegistry)
+		if !isReg {
+			return fmt.Errorf("custom types not supported by provider: %T", e.provider)
+		}
+		if r, ok := e.provider.(*types.Registry); ok {
+			e.clearSourceFor(r)
+		}
+		// Scan the input descriptors for FileDescriptorProto messages and accumulate them into a
+		// synthetic FileDescriptorSet as the FileDescriptorProto messages may refer to each other
+		// and will not resolve properly unless they are part of the same set.
+		var fds *descpb.FileDescriptorSet
+		for _, d := range descs {
+			switch f := d.(type) {
+			case *descpb.FileDescriptorProto:
+				if fds == nil {
+					fds = &descpb.FileDescriptorSet{
+						File: []*descpb.FileDescriptorProto{},
+					}
+				}
+				fds.File = append(fds.File, f)
+			}
+		}
+		if fds != nil {
+			if err := registerFileSet(reg, fds); err != nil {
+				return err
+			}
+		}
+		for _, d := range descs {
+			switch f := d.(type) {
+			case *protoregistry.Files:
+				if err := registerFiles(reg, f); err != nil {
+					return err
+				}
+			case protoreflect.FileDescriptor:
+				if err := reg.RegisterDescriptor(f); err != nil {
+					return err
+				}
+			case *descpb.FileDescriptorSet:
+				if err := registerFileSet(reg, f); err != nil {
+					return err
+				}
+			case *descpb.FileDescriptorProto:
+				// skip, handled as a synthetic file descriptor set.
+			default:
+				return fmt.Errorf("unsupported type descriptor: %T", d)
+			}
+		}
+		return nil
+	})
+}
+
+func registerFileSet(reg protoTypeRegistry, fileSet *descpb.FileDescriptorSet) error {
+	files, err := protodesc.NewFiles(fileSet)
+	if err != nil {
+		return fmt.Errorf("protodesc.NewFiles(%v) failed: %v", fileSet, err)
+	}
+	return registerFiles(reg, files)
+}
+
+func registerFiles(reg protoTypeRegistry, files *protoregistry.Files) error {
+	var err error
+	files.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		err = reg.RegisterDescriptor(fd)
+		return err == nil
+	})
+	return err
 }
 
 // JSONFieldNames supports accessing protocol buffer fields by json-name.

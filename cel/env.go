@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 
+	"cel.dev/cel-go/cel/typeenv"
 	"cel.dev/cel-go/checker"
 	chkdecls "cel.dev/cel-go/checker/decls"
 	"cel.dev/cel-go/common"
@@ -143,8 +144,7 @@ type Env struct {
 	functions       map[string]*decls.FunctionDecl
 	macros          []Macro
 	contextProto    protoreflect.MessageDescriptor
-	adapter         types.Adapter
-	provider        types.Provider
+	types           *typeenv.Env
 	features        map[int]bool
 	appliedFeatures map[int]bool
 	limits          map[limitID]int
@@ -448,17 +448,16 @@ func NewEnv(opts ...EnvOption) (*Env, error) {
 // See the EnvOption helper functions for the options that can be used to configure the
 // environment.
 func NewCustomEnv(opts ...EnvOption) (*Env, error) {
-	registry, err := types.NewRegistry()
+	te, err := typeenv.NewEnv()
 	if err != nil {
 		return nil, err
 	}
 	return (&Env{
+		types:           te,
 		variables:       []*decls.VariableDecl{},
 		functions:       map[string]*decls.FunctionDecl{},
 		macros:          []parser.Macro{},
-		Container:       containers.DefaultContainer,
-		adapter:         registry,
-		provider:        registry,
+		Container:       te.Container(),
 		features:        map[int]bool{},
 		appliedFeatures: map[int]bool{},
 		limits:          map[limitID]int{},
@@ -604,6 +603,10 @@ func (e *Env) CompileSource(src Source) (*Ast, *Issues) {
 // TypeProvider are immutable, or that their underlying implementations are based on the
 // ref.TypeRegistry which provides a Copy method which will be invoked by this method.
 func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
+	return e.extend(extendTypeEnv, opts...)
+}
+
+func (e *Env) extend(extendTE func(*typeenv.Env, *containers.Container) (*typeenv.Env, error), opts ...EnvOption) (*Env, error) {
 	if _, chkErr := e.getCheckerOrError(); chkErr != nil {
 		return nil, chkErr
 	}
@@ -614,34 +617,14 @@ func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
 	macsCopy := slices.Clone(e.macros)
 	progOptsCopy := slices.Clone(e.progOpts)
 	validatorsCopy := slices.Clone(e.validators)
-	costOptsCopy := slices.Clone(e.costOptions)
 
-	// Copy the adapter / provider if they appear to be mutable.
-	adapter := e.adapter
-	provider := e.provider
-	adapterReg, isAdapterReg := e.adapter.(*types.Registry)
-	providerReg, isProviderReg := e.provider.(*types.Registry)
-	// In most cases the provider and adapter will be a ref.TypeRegistry;
-	// however, in the rare cases where they are not, they are assumed to
-	// be immutable. Since it is possible to set the TypeProvider separately
-	// from the TypeAdapter, the possible configurations which could use a
-	// TypeRegistry as the base implementation are captured below.
-	if isAdapterReg && isProviderReg {
-		reg := providerReg.Copy()
-		provider = reg
-		// If the adapter and provider are the same object, set the adapter
-		// to the same ref.TypeRegistry as the provider.
-		if adapterReg == providerReg {
-			adapter = reg
-		} else {
-			// Otherwise, make a copy of the adapter.
-			adapter = adapterReg.Copy()
-		}
-	} else if isProviderReg {
-		provider = providerReg.Copy()
-	} else if isAdapterReg {
-		adapter = adapterReg.Copy()
+	// Extend the type environment, which copies the adapter / provider if they appear to be
+	// mutable, and resolves names within the parent's container.
+	te, err := extendTE(e.types, e.Container)
+	if err != nil {
+		return nil, err
 	}
+	costOptsCopy := slices.Clone(e.costOptions)
 
 	ext := &Env{
 		parent:          e,
@@ -651,13 +634,12 @@ func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
 		macros:          macsCopy,
 		contextProto:    e.contextProto,
 		progOpts:        progOptsCopy,
-		adapter:         adapter,
+		types:           te,
 		features:        e.features,
 		limits:          e.limits,
 		appliedFeatures: e.appliedFeatures,
 		libraries:       e.libraries,
 		validators:      validatorsCopy,
-		provider:        provider,
 		chkOpts:         chkOptsCopy,
 		prsrOpts:        prsrOptsCopy,
 		costOptions:     costOptsCopy,
@@ -862,29 +844,90 @@ func (e *Env) initDispatcher() (interpreter.Dispatcher, bool, error) {
 
 // CELTypeAdapter returns the `types.Adapter` configured for the environment.
 func (e *Env) CELTypeAdapter() types.Adapter {
-	return e.adapter
+	return e.types.CELTypeAdapter()
 }
 
 // CELTypeProvider returns the `types.Provider` configured for the environment.
 func (e *Env) CELTypeProvider() types.Provider {
-	return e.provider
+	return e.types.CELTypeProvider()
 }
 
 // TypeAdapter returns the `ref.TypeAdapter` configured for the environment.
 //
 // Deprecated: use CELTypeAdapter()
 func (e *Env) TypeAdapter() ref.TypeAdapter {
-	return e.adapter
+	return e.CELTypeAdapter()
 }
 
 // TypeProvider returns the `ref.TypeProvider` configured for the environment.
 //
 // Deprecated: use CELTypeProvider()
 func (e *Env) TypeProvider() ref.TypeProvider {
-	if legacyProvider, ok := e.provider.(ref.TypeProvider); ok {
+	provider := e.CELTypeProvider()
+	if legacyProvider, ok := provider.(ref.TypeProvider); ok {
 		return legacyProvider
 	}
-	return &interopLegacyTypeProvider{Provider: e.provider}
+	return &interopLegacyTypeProvider{Provider: provider}
+}
+
+// TypeEnv returns the type environment of the Env.
+//
+// The type environment is sealed once the Env has been configured, so it may be shared with the
+// components which compile and evaluate expressions against the Env.
+func (e *Env) TypeEnv() *typeenv.Env {
+	return e.types
+}
+
+// typeOption returns an EnvOption which applies a typeenv.TypeEnvOption to the Env's type
+// environment.
+//
+// While the Env is being configured the option is applied to its type environment directly. An
+// option applied to an Env which has already been configured, e.g. by tooling which applies a
+// library to an existing Env, instead returns an extension of the Env configured with the option.
+// Neither the configured Env nor its sealed type environment, which may be shared with other
+// components, is modified, and the extension's type-checker observes the option.
+func typeOption(opt typeenv.TypeEnvOption) EnvOption {
+	var envOpt EnvOption
+	envOpt = func(e *Env) (*Env, error) {
+		if e.types.Sealed() {
+			return e.Extend(envOpt)
+		}
+		if err := opt(e.types); err != nil {
+			return nil, err
+		}
+		e.Container = e.types.Container()
+		return e, nil
+	}
+	return envOpt
+}
+
+// sealTypes seals the Env's type environment, applying the JSON field names setting when the Env
+// configures one.
+//
+// An option may replace the Env being configured with one which has already been configured, e.g.
+// FromConfig with a configuration which disables the standard library, in which case the type
+// environment is already sealed. If its JSON field names setting differs from the Env's, the Env
+// is extended so that the extension's type environment is sealed with the Env's setting.
+func (e *Env) sealTypes() (*Env, error) {
+	enabled, configured := e.features[featureJSONFieldNames]
+	if !e.types.Sealed() {
+		if configured {
+			// The type environment is being configured by this Env, so the option is applied to
+			// it directly, which cannot fail, and Seal completes the configuration in place.
+			_ = typeenv.JSONFieldNames(enabled)(e.types)
+		}
+		return e, e.types.Seal()
+	}
+	if !configured || e.types.JSONFieldNames() == enabled {
+		return e, nil
+	}
+	return e.Extend()
+}
+
+// extendTypeEnv extends the type environment of an Env for use by an extended Env, which resolves
+// names within the given container.
+func extendTypeEnv(te *typeenv.Env, cont *containers.Container) (*typeenv.Env, error) {
+	return te.Extend(typeenv.WithContainer(cont))
 }
 
 // UnknownVars returns a PartialActivation which marks all variables declared in the Env as
@@ -1054,16 +1097,10 @@ func (e *Env) configure(opts []EnvOption) (*Env, error) {
 		return nil, err
 	}
 
-	// Enable JSON field names is using a proto-based *types.Registry
-	if e.HasFeature(featureJSONFieldNames) {
-		reg, isReg := e.provider.(*types.Registry)
-		if !isReg {
-			return nil, fmt.Errorf("JSONFieldNames() option is only compatible with *types.Registry providers")
-		}
-		err := reg.WithJSONFieldNames(true)
-		if err != nil {
-			return nil, err
-		}
+	// Seal the type environment now that all options have run. Sealing applies the JSON field
+	// names setting, which is derived from the environment's features, exactly once.
+	if e, err = e.sealTypes(); err != nil {
+		return nil, err
 	}
 
 	// Ensure that the checker init happens eagerly rather than lazily.
@@ -1128,7 +1165,7 @@ func (e *Env) initChecker() (*checker.Env, error) {
 			chkOpts = append(chkOpts, checker.ValidatedDeclarations(parentChk))
 		}
 
-		ce, err := checker.NewEnv(e.Container, e.provider, chkOpts...)
+		ce, err := checker.NewEnv(e.Container, e.CELTypeProvider(), chkOpts...)
 		if err != nil {
 			e.setCheckerOrError(nil, err)
 			return
@@ -1361,9 +1398,10 @@ func (p *interopLegacyTypeProvider) FindFieldType(structType, fieldName string) 
 			return nil, false
 		}
 		return &ref.FieldType{
-			Type:    et,
-			IsSet:   cft.IsSet,
-			GetFrom: cft.GetFrom,
+			Type:        et,
+			IsSet:       cft.IsSet,
+			GetFrom:     cft.GetFrom,
+			IsJSONField: cft.IsJSONField,
 		}, true
 	}
 	return nil, false

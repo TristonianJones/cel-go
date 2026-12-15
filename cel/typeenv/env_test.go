@@ -25,7 +25,11 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 
 	proto3pb "cel.dev/cel-go/test/proto3pb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	descpb "google.golang.org/protobuf/types/descriptorpb"
 )
 
 const testType = "google.expr.proto3.test.TestAllTypes"
@@ -151,6 +155,59 @@ func TestTypes(t *testing.T) {
 				t.Error("NewEnv() succeeded, wanted error")
 			}
 		})
+	}
+}
+
+func TestTypeDescs(t *testing.T) {
+	selfFD := &descpb.FileDescriptorProto{
+		Name:    proto.String("self.proto"),
+		Package: proto.String("self"),
+		Syntax:  proto.String("proto3"),
+		MessageType: []*descpb.DescriptorProto{{
+			Name: proto.String("Msg"),
+			Field: []*descpb.FieldDescriptorProto{{
+				Name:     proto.String("id"),
+				Number:   proto.Int32(1),
+				Label:    descpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+				JsonName: proto.String("id"),
+			}},
+		}},
+	}
+	fd := (&proto3pb.TestAllTypes{}).ProtoReflect().Descriptor().ParentFile()
+	var files protoregistry.Files
+	if err := files.RegisterFile(fd); err != nil {
+		t.Fatalf("RegisterFile() failed: %v", err)
+	}
+	env := mustNewEnv(t, TypeDescs(fd, &files, selfFD, &descpb.FileDescriptorSet{File: []*descpb.FileDescriptorProto{selfFD}}))
+	for _, typeName := range []string{testType, "self.Msg"} {
+		if _, found := env.CELTypeProvider().FindStructType(typeName); !found {
+			t.Errorf("FindStructType(%q) not found", typeName)
+		}
+	}
+	// TypeDescs registers types with a copy of a caller's registry, like Types.
+	reg := newRegistry(t)
+	custom := mustNewEnv(t, CustomTypeAdapter(reg), CustomTypeProvider(reg), TypeDescs(fd))
+	if hasTestType(reg) || !hasTestType(custom.CELTypeProvider()) || !sameRegistry(custom) {
+		t.Error("TypeDescs() did not register the type with a shared copy of the caller's registry")
+	}
+	if err := TypeDescs(fd)(mustSeal(t, mustNewEnv(t))); !errors.Is(err, errSealed) {
+		t.Errorf("TypeDescs() on a sealed environment got %v, wanted %v", err, errSealed)
+	}
+
+	missingImport := &descpb.FileDescriptorProto{Name: proto.String("bad.proto"), Dependency: []string{"missing.proto"}}
+	errReg := &errProtoRegistry{err: errors.New("registry failure")}
+	for name, opts := range map[string][]TypeEnvOption{
+		"missing import in set":   {TypeDescs(&descpb.FileDescriptorSet{File: []*descpb.FileDescriptorProto{missingImport}})},
+		"missing import in proto": {TypeDescs(missingImport)},
+		"unsupported descriptor":  {TypeDescs(123)},
+		"unsupported provider":    {CustomTypeProvider(&celOnlyProvider{}), TypeDescs(fd)},
+		"descriptor error":        {CustomTypeProvider(errReg), TypeDescs(fd)},
+		"files error":             {CustomTypeProvider(errReg), TypeDescs(&files)},
+	} {
+		if _, err := NewEnv(opts...); err == nil {
+			t.Errorf("NewEnv(%s) succeeded, wanted error", name)
+		}
 	}
 }
 

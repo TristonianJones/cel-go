@@ -23,8 +23,10 @@ import (
 	"sync"
 	"testing"
 
+	"cel.dev/cel-go/cel/typeenv"
 	"cel.dev/cel-go/common"
 	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/containers"
 	"cel.dev/cel-go/common/decls"
 	"cel.dev/cel-go/common/env"
 	"cel.dev/cel-go/common/operators"
@@ -1498,21 +1500,313 @@ type mockTypeProvider struct {
 	ref.TypeProvider
 }
 
-func TestMaybeInteropProvider_Error(t *testing.T) {
-	_, err := maybeInteropProvider(123)
-	if err == nil {
-		t.Error("maybeInteropProvider(int) should return error")
+func TestExtendTypesCopyOnWrite(t *testing.T) {
+	base, err := NewCustomEnv()
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	const typeName = "google.expr.proto3.test.TestAllTypes"
+	ext, err := base.Extend(Types(&proto3pb.TestAllTypes{}))
+	if err != nil {
+		t.Fatalf("Extend(Types()) failed: %v", err)
+	}
+	if _, found := ext.CELTypeProvider().FindStructType(typeName); !found {
+		t.Errorf("extended env FindStructType(%q) not found", typeName)
+	}
+	if _, found := base.CELTypeProvider().FindStructType(typeName); found {
+		t.Errorf("base env FindStructType(%q) found a type registered on the extended env", typeName)
+	}
+	if _, err := base.Extend(Types(123)); err == nil {
+		t.Error("Extend(Types(123)) succeeded, wanted error")
 	}
 }
 
-func TestMaybeInteropProvider_LegacyTypeProvider(t *testing.T) {
-	tp := &mockTypeProvider{}
-	p, err := maybeInteropProvider(tp)
+func TestExtendTypeEnvError(t *testing.T) {
+	base, err := NewCustomEnv()
 	if err != nil {
-		t.Fatalf("maybeInteropProvider(mockTypeProvider) failed: %v", err)
+		t.Fatalf("NewCustomEnv() failed: %v", err)
 	}
-	if _, ok := p.(*interopCELTypeProvider); !ok {
-		t.Errorf("expected *interopCELTypeProvider, got %T", p)
+	wantErr := errors.New("extend failure")
+	if _, err := base.extend(func(*typeenv.Env, *containers.Container) (*typeenv.Env, error) { return nil, wantErr }); !errors.Is(err, wantErr) {
+		t.Errorf("extend() got %v, wanted %v", err, wantErr)
+	}
+}
+
+func TestJSONFieldNamesAndRegistryIdentity(t *testing.T) {
+	t.Run("copies custom registry", func(t *testing.T) {
+		reg, err := types.NewRegistry(&proto3pb.TestAllTypes{})
+		if err != nil {
+			t.Fatalf("types.NewRegistry() failed: %v", err)
+		}
+		env, err := NewCustomEnv(CustomTypeProvider(reg), CustomTypeAdapter(reg), Types(types.NewObjectType("copied.Type")))
+		if err != nil {
+			t.Fatalf("NewCustomEnv() failed: %v", err)
+		}
+		// The caller's registry is copied rather than modified or sealed, and the adapter and
+		// provider continue to share the copy.
+		if env.CELTypeProvider() == types.Provider(reg) || reg.Sealed() {
+			t.Error("the caller-supplied *types.Registry was used by the sealed type environment")
+		}
+		if any(env.CELTypeAdapter()) != any(env.CELTypeProvider()) {
+			t.Error("CELTypeAdapter() and CELTypeProvider() no longer share a registry")
+		}
+		const nested = "copied.Type"
+		if _, found := reg.FindIdent(nested); found {
+			t.Errorf("Types() registered %q with the caller-supplied registry", nested)
+		}
+		if _, found := env.CELTypeProvider().FindIdent(nested); !found {
+			t.Errorf("FindStructType(%q) not found", nested)
+		}
+	})
+
+	t.Run("enables json field names after custom provider", func(t *testing.T) {
+		reg, err := types.NewRegistry(&proto3pb.TestAllTypes{})
+		if err != nil {
+			t.Fatalf("types.NewRegistry() failed: %v", err)
+		}
+		env, err := NewCustomEnv(JSONFieldNames(true), CustomTypeProvider(reg))
+		if err != nil {
+			t.Fatalf("NewCustomEnv() failed: %v", err)
+		}
+		if !env.types.JSONFieldNames() {
+			t.Error("JSONFieldNames(true) did not enable JSON field names on the type environment")
+		}
+		if reg.JSONFieldNames() {
+			t.Error("JSONFieldNames(true) modified the caller-supplied *types.Registry")
+		}
+		if _, found := env.CELTypeProvider().FindStructFieldType("google.expr.proto3.test.TestAllTypes", "singleInt64"); !found {
+			t.Error("FindStructFieldType(singleInt64) not found with JSONFieldNames(true)")
+		}
+	})
+
+	t.Run("extend json field names isolates parent", func(t *testing.T) {
+		parent, err := NewCustomEnv(Types(&proto3pb.TestAllTypes{}))
+		if err != nil {
+			t.Fatalf("NewCustomEnv() failed: %v", err)
+		}
+		child, err := parent.Extend(JSONFieldNames(true))
+		if err != nil {
+			t.Fatalf("Extend(JSONFieldNames(true)) failed: %v", err)
+		}
+		parentReg := parent.CELTypeProvider().(*types.Registry)
+		childReg := child.CELTypeProvider().(*types.Registry)
+		if parentReg.JSONFieldNames() || parent.types.JSONFieldNames() {
+			t.Error("Extend(JSONFieldNames(true)) mutated parent registry or type environment state")
+		}
+		if !childReg.JSONFieldNames() || !child.types.JSONFieldNames() {
+			t.Error("Extend(JSONFieldNames(true)) did not enable JSON field names on child")
+		}
+	})
+
+	t.Run("disable json field names in extended env", func(t *testing.T) {
+		parent, err := NewCustomEnv(JSONFieldNames(true), Types(&proto3pb.TestAllTypes{}))
+		if err != nil {
+			t.Fatalf("NewCustomEnv() failed: %v", err)
+		}
+		child, err := parent.Extend(JSONFieldNames(false))
+		if err != nil {
+			t.Fatalf("Extend(JSONFieldNames(false)) failed: %v", err)
+		}
+		if child.types.JSONFieldNames() {
+			t.Error("child type environment still has JSONFieldNames enabled after JSONFieldNames(false)")
+		}
+		if !parent.types.JSONFieldNames() {
+			t.Error("parent type environment JSONFieldNames setting was modified")
+		}
+		if _, err := child.Extend(CustomTypeProvider(&mockTypeProvider{})); err != nil {
+			t.Errorf("child.Extend(CustomTypeProvider(legacy)) failed after disabling JSONFieldNames: %v", err)
+		}
+	})
+
+	t.Run("rejects non-registry provider with json field names", func(t *testing.T) {
+		if _, err := NewCustomEnv(JSONFieldNames(true), CustomTypeProvider(&mockTypeProvider{})); err == nil {
+			t.Error("NewCustomEnv(JSONFieldNames(true), CustomTypeProvider(legacy)) succeeded, wanted error")
+		}
+	})
+}
+
+func TestContainerAndAbbrevsSyncTypeEnv(t *testing.T) {
+	base, err := NewCustomEnv(
+		Container("test.pkg"),
+		Abbrevs("google.expr.proto3.test.TestAllTypes"),
+	)
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	if base.Container != base.types.Container() {
+		t.Error("base.Container and the type environment container diverged after NewCustomEnv")
+	}
+	ext, err := base.Extend(Container("other.pkg"))
+	if err != nil {
+		t.Fatalf("Extend(Container()) failed: %v", err)
+	}
+	if ext.Container != ext.types.Container() || ext.types.Container().Name() != "other.pkg" {
+		t.Errorf("ext.types.Container().Name() = %q, want %q (synced with ext.Container)", ext.types.Container().Name(), ext.Container.Name())
+	}
+}
+
+func TestTypeEnvSealedAfterConfigure(t *testing.T) {
+	env, err := NewEnv(Types(&proto3pb.TestAllTypes{}))
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	te := env.TypeEnv()
+	if !te.Sealed() {
+		t.Fatal("TypeEnv() is not sealed after NewEnv()")
+	}
+	if err := typeenv.Types(&proto3pb.TestAllTypes{})(te); err == nil {
+		t.Error("applying a type option to a sealed type environment succeeded, wanted error")
+	}
+	// Extending the env extends its sealed type environment, and seals the extension.
+	ext, err := env.Extend(Container("google.expr.proto3.test"))
+	if err != nil {
+		t.Fatalf("Extend() failed: %v", err)
+	}
+	if ext.TypeEnv() == te || !ext.TypeEnv().Sealed() {
+		t.Error("Extend() did not create a new, sealed type environment")
+	}
+	if te.Container().Name() != "" {
+		t.Errorf("Extend(Container()) modified the parent type environment container: %q", te.Container().Name())
+	}
+}
+
+func TestTypeOptionOnConfiguredEnv(t *testing.T) {
+	env, err := NewEnv(Variable("x", IntType))
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	const typeName = "google.expr.proto3.test.TestAllTypes"
+	// Initialize the checker before the option is applied.
+	if _, iss := env.Compile("x == 1"); iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	sealed := env.TypeEnv()
+	// Applying a type option to a configured Env returns an extension of it.
+	ext, err := Types(&proto3pb.TestAllTypes{})(env)
+	if err != nil {
+		t.Fatalf("Types() on a configured Env failed: %v", err)
+	}
+	if ext == env || ext.TypeEnv() == sealed || !ext.TypeEnv().Sealed() {
+		t.Fatal("Types() on a configured Env did not return an extension with a sealed type environment")
+	}
+	if _, found := ext.CELTypeProvider().FindStructType(typeName); !found {
+		t.Errorf("FindStructType(%q) not found on the extension", typeName)
+	}
+	// The extension's checker observes the new type.
+	if _, iss := ext.Compile(typeName + "{single_int64: x}.single_int64 == 1"); iss.Err() != nil {
+		t.Errorf("Compile() on the extension failed: %v", iss.Err())
+	}
+	// Neither the configured Env nor its sealed type environment are modified.
+	if env.TypeEnv() != sealed {
+		t.Error("Types() on a configured Env replaced its type environment")
+	}
+	if _, found := sealed.CELTypeProvider().FindStructType(typeName); found {
+		t.Error("Types() on a configured Env modified its sealed type environment")
+	}
+	if _, err := Types(123)(env); err == nil {
+		t.Error("Types(123) on a configured Env succeeded, wanted error")
+	}
+}
+
+func TestNativeTypesOnConfiguredEnv(t *testing.T) {
+	type configuredWidget struct{ Name string }
+	env, err := NewEnv()
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	sealed := env.TypeEnv()
+	// types.ComposeTypes, as used by ext.NativeTypes, composes over a copy of the sealed registry.
+	p, a, err := types.ComposeTypes(env.CELTypeProvider(), env.CELTypeAdapter(), reflect.TypeOf(configuredWidget{}))
+	if err != nil {
+		t.Fatalf("ComposeTypes() failed: %v", err)
+	}
+	ext, err := CustomTypeAdapter(a)(env)
+	if err == nil {
+		ext, err = CustomTypeProvider(p)(ext)
+	}
+	if err != nil {
+		t.Fatalf("CustomTypeAdapter / CustomTypeProvider on a configured Env failed: %v", err)
+	}
+	const typeName = "cel.configuredWidget"
+	if _, found := ext.CELTypeProvider().FindStructType(typeName); !found {
+		t.Errorf("FindStructType(%q) not found on the extension", typeName)
+	}
+	if _, found := sealed.CELTypeProvider().FindStructType(typeName); found {
+		t.Error("composing types over a configured Env modified its sealed type environment")
+	}
+}
+
+func TestSealTypesOfReplacedEnv(t *testing.T) {
+	base, err := NewCustomEnv(Types(&proto3pb.TestAllTypes{}))
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	replace := func(*Env) (*Env, error) { return base, nil }
+	const typeName = "google.expr.proto3.test.TestAllTypes"
+	tests := []struct {
+		name     string
+		opts     []EnvOption
+		wantJSON bool
+	}{
+		{name: "unconfigured", opts: []EnvOption{replace}},
+		{name: "same setting", opts: []EnvOption{replace, JSONFieldNames(false)}},
+		{name: "different setting", opts: []EnvOption{replace, JSONFieldNames(true)}, wantJSON: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env, err := NewCustomEnv(tc.opts...)
+			if err != nil {
+				t.Fatalf("NewCustomEnv() failed: %v", err)
+			}
+			if !env.TypeEnv().Sealed() || env.TypeEnv().JSONFieldNames() != tc.wantJSON {
+				t.Errorf("TypeEnv() got (sealed=%t, JSONFieldNames()=%t), wanted (true, %t)", env.TypeEnv().Sealed(), env.TypeEnv().JSONFieldNames(), tc.wantJSON)
+			}
+			_, found := env.CELTypeProvider().FindStructFieldType(typeName, "singleInt64")
+			if found != tc.wantJSON {
+				t.Errorf("FindStructFieldType(singleInt64) got %t, wanted %t", found, tc.wantJSON)
+			}
+			if base.TypeEnv().JSONFieldNames() {
+				t.Error("sealing the replaced Env modified the configured Env")
+			}
+		})
+	}
+}
+
+func TestExtendInheritsAssignedContainer(t *testing.T) {
+	env, err := NewCustomEnv()
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	// A container assigned directly to the exported field is inherited by extended envs.
+	cont, err := env.Container.Extend(containers.Name("assigned.pkg"))
+	if err != nil {
+		t.Fatalf("Container.Extend() failed: %v", err)
+	}
+	env.Container = cont
+	ext, err := env.Extend()
+	if err != nil {
+		t.Fatalf("Extend() failed: %v", err)
+	}
+	if got := ext.TypeEnv().Container().Name(); got != "assigned.pkg" {
+		t.Errorf("extended TypeEnv().Container().Name() got %q, wanted 'assigned.pkg'", got)
+	}
+}
+
+func TestCustomTypeProvider_UnsupportedType(t *testing.T) {
+	if _, err := NewCustomEnv(CustomTypeProvider(123)); err == nil {
+		t.Error("CustomTypeProvider(int) should return error")
+	}
+}
+
+func TestCustomTypeProvider_LegacyTypeProvider(t *testing.T) {
+	tp := &mockTypeProvider{}
+	env, err := NewCustomEnv(CustomTypeProvider(tp))
+	if err != nil {
+		t.Fatalf("CustomTypeProvider(mockTypeProvider) failed: %v", err)
+	}
+	// The legacy provider is wrapped to satisfy types.Provider, though field names cannot be listed.
+	if _, found := env.CELTypeProvider().FindStructFieldNames("any.Type"); found {
+		t.Error("CELTypeProvider().FindStructFieldNames() returned true for a legacy provider")
 	}
 }
 
@@ -1970,4 +2264,24 @@ func TestResolutionCandidates(t *testing.T) {
 			t.Errorf("ToConfig() got features %v, wanted none", conf.Features)
 		}
 	})
+}
+
+func TestTypeProviderInteropPreservesIsJSONField(t *testing.T) {
+	reg, err := types.NewRegistry(&proto3pb.TestAllTypes{}, types.JSONFieldNames(true))
+	if err != nil {
+		t.Fatalf("types.NewRegistry() failed: %v", err)
+	}
+	env, err := NewCustomEnv(CustomTypeProvider(&celOnlyTypeProvider{Provider: reg}))
+	if err != nil {
+		t.Fatalf("NewCustomEnv() failed: %v", err)
+	}
+	ft, found := env.TypeProvider().FindFieldType("google.expr.proto3.test.TestAllTypes", "singleInt32")
+	if !found || !ft.IsJSONField {
+		t.Errorf("TypeProvider().FindFieldType(singleInt32) got (%v, %t), wanted a JSON field", ft, found)
+	}
+}
+
+// celOnlyTypeProvider implements only the types.Provider interface.
+type celOnlyTypeProvider struct {
+	types.Provider
 }
