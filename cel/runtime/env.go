@@ -1,0 +1,162 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package runtime provides a CEL evaluation environment which does not depend on the CEL parser,
+// type-checker, or AST optimizer.
+//
+// The types available to a runtime environment, its container, and whether protobuf fields are
+// accessed by their JSON names are configured by a cel/typeenv type environment supplied with the
+// TypeEnv option.
+package runtime
+
+import (
+	"errors"
+	"maps"
+	"sync"
+
+	"cel.dev/cel-go/cel/typeenv"
+	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/functions"
+	"cel.dev/cel-go/interpreter"
+)
+
+// Env encapsulates the runtime context necessary to plan and evaluate CEL ASTs.
+type Env struct {
+	types    *typeenv.Env
+	bindings map[string]*functions.Overload
+
+	errorOnBadPresenceTest bool
+	regexProgramSizeLimit  int
+
+	// Flags for copy-on-write behavior with Env.Extend.
+	funcsShared bool
+
+	parent *Env
+
+	// sharedDispatcher caches a dispatcher populated with the env's function
+	// bindings, built once and reused across every Program() constructed from
+	// this env. It is read-only after construction; each Program layers a thin
+	// child over it for per-program Functions(). Extended envs reuse the parent's
+	// dispatcher if functions are unchanged.
+	sharedDispatcher interpreter.Dispatcher
+	dispOnce         sync.Once
+}
+
+// defaultTypeEnv returns a sealed type environment with the default types.
+func defaultTypeEnv() (*typeenv.Env, error) {
+	te, err := typeenv.NewEnv()
+	if err == nil {
+		err = te.Seal()
+	}
+	return te, err
+}
+
+// NewCustomEnv creates a runtime environment configured with the provided options.
+//
+// Unless a type environment is supplied with the TypeEnv option, the runtime environment uses
+// the default types. See the EnvOption helper functions for the options that can be used to
+// configure the environment.
+func NewCustomEnv(opts ...EnvOption) (*Env, error) {
+	return newCustomEnv(defaultTypeEnv, opts...)
+}
+
+func newCustomEnv(newTypes func() (*typeenv.Env, error), opts ...EnvOption) (*Env, error) {
+	e, err := (&Env{
+		bindings: map[string]*functions.Overload{},
+	}).configure(opts)
+	if err != nil {
+		return nil, err
+	}
+	if e.types == nil {
+		if e.types, err = newTypes(); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+// Extend creates a new runtime environment by extending the current one with additional options.
+//
+// The extended Env shares the current one's sealed type environment unless a TypeEnv option
+// replaces it, and does not share mutable state with it.
+func (e *Env) Extend(opts ...EnvOption) (*Env, error) {
+	ext := &Env{
+		parent:                 e,
+		types:                  e.types,
+		bindings:               e.bindings,
+		errorOnBadPresenceTest: e.errorOnBadPresenceTest,
+		regexProgramSizeLimit:  e.regexProgramSizeLimit,
+		funcsShared:            true,
+	}
+	return ext.configure(opts)
+}
+
+// configure applies a series of EnvOptions to the current environment.
+func (e *Env) configure(opts []EnvOption) (*Env, error) {
+	var err error
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		e, err = opt(e)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+// TypeEnv returns the sealed type environment used by the runtime environment.
+func (e *Env) TypeEnv() *typeenv.Env {
+	return e.types
+}
+
+func (e *Env) ensureMutableBindings() {
+	if e.funcsShared {
+		e.bindings = maps.Clone(e.bindings)
+		e.funcsShared = false
+	}
+}
+
+// Program generates an evaluable instance of the AST within the runtime environment.
+//
+// The AST is planned as-is: it is expected to have been parsed, and optionally type-checked,
+// by a separate process.
+func (e *Env) Program(a *ast.AST, opts ...ProgramOption) (Program, error) {
+	return newProgram(e, a, opts)
+}
+
+func (e *Env) initDispatcher() interpreter.Dispatcher {
+	e.dispOnce.Do(func() {
+		if e.parent != nil && e.funcsShared {
+			// The dispatcher setup is skipped when the child has mutated the function set.
+			// As the child function set contains a copy of all parent function bindings
+			// by virtue of copy on write semantics.
+			e.sharedDispatcher = e.parent.initDispatcher()
+			return
+		}
+		overloads := make([]*functions.Overload, 0, len(e.bindings))
+		for _, b := range e.bindings {
+			overloads = append(overloads, b)
+		}
+		d := interpreter.NewDispatcher()
+		// The bindings are keyed by operator, so adding them cannot fail with a duplicate
+		// overload error.
+		_ = d.Add(overloads...)
+		e.sharedDispatcher = d
+	})
+	return e.sharedDispatcher
+}
+
+var errNilTypeEnv = errors.New("type environment must not be nil")
