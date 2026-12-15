@@ -174,7 +174,7 @@ func (f *ExecutionFrame) SetContext(ctx context.Context, interruptCheckFrequency
 	f.ctx = evalContextPool.Get().(*evalContext)
 	f.ctx.ctx, f.ctx.cancel = context.WithCancel(ctx)
 	f.ctx.asyncCalls = asyncCallStateTrackerPool.create()
-	f.ctx.gate = &asyncGate{}
+	f.ctx.gate = &asyncGate{calls: f.ctx.asyncCalls}
 	f.ctx.interrupt = ctx.Done()
 	f.ctx.interruptCheckFrequency = interruptCheckFrequency
 	f.ctx.interruptCheckCount.Store(0)
@@ -358,10 +358,13 @@ func (f *ExecutionFrame) ComputeResult(id int64, function, overload string, impl
 	if res := acs.ResultOrUnknown(); res != nil {
 		return res
 	}
-	return types.NewUnknown(acs.callID, nil)
+	return types.NewUnknownRequest(0, newAsyncCallRequest(acs, f.ctx))
 }
 
-// DispatchPendingAsyncCalls launches pending asynchronous calls for the specified required call IDs.
+// DispatchPendingAsyncCalls launches pending asynchronous calls for the specified call IDs.
+//
+// Deprecated: an Unknown that depends on asynchronous calls carries an AsyncCallRequest per call;
+// use AsyncCallRequest.Launch, or the program's handler for AsyncCallKind.
 func (f *ExecutionFrame) DispatchPendingAsyncCalls(callIDs []int64) {
 	if f.ctx == nil || f.ctx.asyncCalls == nil {
 		return
@@ -369,7 +372,7 @@ func (f *ExecutionFrame) DispatchPendingAsyncCalls(callIDs []int64) {
 	t := f.ctx.asyncCalls
 	for _, callID := range callIDs {
 		if acs := t.getByID(callID); acs != nil {
-			t.launch(f.ctx.ctx, acs, f.ctx.observer)
+			launch(f.ctx.ctx, acs, f.ctx.observer)
 		}
 	}
 }
@@ -396,7 +399,8 @@ func (f *ExecutionFrame) AsyncCall(callID int64) AsyncCall {
 }
 
 // SetCompletions configures a channel to receive callIDs when asynchronous evaluations finish.
-func (f *ExecutionFrame) SetCompletions(ch chan<- int64) error {
+// The handler for AsyncCallKind receives from it through AsyncEvaluation.Completions.
+func (f *ExecutionFrame) SetCompletions(ch chan int64) error {
 	if f.ctx == nil {
 		return errors.New("asynchronous evaluation options require the execution frame to have a context configured")
 	}

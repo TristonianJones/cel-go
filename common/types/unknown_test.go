@@ -405,3 +405,131 @@ func newUnk(t *testing.T, id int64, varName string) *Unknown {
 	t.Helper()
 	return NewUnknown(id, NewAttributeTrail(varName))
 }
+
+type testRequest struct {
+	kind string
+	key  any
+}
+
+func (r testRequest) Kind() UnknownRequestKind { return UnknownRequestKind(r.kind) }
+func (r testRequest) Key() any                 { return r.key }
+
+type needKey struct {
+	content string
+	tag     string
+}
+
+func TestUnknownRequests(t *testing.T) {
+	a := testRequest{kind: "classify.need", key: needKey{"doc", "threat:injection"}}
+	b := testRequest{kind: "classify.need", key: needKey{"doc", "privacy:secret-key"}}
+	c := testRequest{kind: "other", key: "x"}
+
+	u := NewUnknownRequest(3, a, nil, a, b)
+	if got, _ := u.GetRequests(3); len(got) != 3 {
+		t.Errorf("GetRequests(3) = %v; want all three non-nil requests (no deduplication)", got)
+	}
+	if !u.HasRequests() || u.HasUnknownFunction() || !reflect.DeepEqual(u.IDs(), []int64{3}) {
+		t.Errorf("HasRequests=%v HasUnknownFunction=%v IDs=%v", u.HasRequests(), u.HasUnknownFunction(), u.IDs())
+	}
+	if NewUnknownRequest(1, nil).HasRequests() {
+		t.Error("NewUnknownRequest() with only nil requests has requests")
+	}
+
+	// Merging keeps attribute trails and requests side by side, by expression id.
+	attr := NewUnknown(7, NewAttributeTrail("x"))
+	m := MergeUnknowns(MergeUnknowns(u, attr), NewUnknownRequest(3, c))
+	if !reflect.DeepEqual(m.IDs(), []int64{3, 7}) {
+		t.Errorf("merged IDs() = %v; want [3 7]", m.IDs())
+	}
+	if got := m.Requests(); len(got) != 4 || got[3] != c {
+		t.Errorf("merged Requests() = %v; want the three original requests then c", got)
+	}
+	if trails, ok := m.GetAttributeTrails(7); !ok || len(trails) != 1 {
+		t.Errorf("merged attribute trails = %v, %v; want the trail for id 7", trails, ok)
+	}
+	if merged, _ := MaybeMergeUnknowns(attr, u); len(merged.Requests()) != 3 {
+		t.Errorf("MaybeMergeUnknowns() lost requests: %v", merged)
+	}
+	if got, _ := u.GetRequests(3); len(got) != 3 || attr.HasRequests() {
+		t.Error("MergeUnknowns() modified an input")
+	}
+	got, _ := m.GetRequests(3)
+	got[0] = c
+	if again, _ := m.GetRequests(3); again[0] != a {
+		t.Error("GetRequests() returned an aliased slice")
+	}
+
+	// Contains compares requests by id, kind, and key.
+	if !m.Contains(NewUnknownRequest(3, testRequest{kind: "classify.need", key: needKey{"doc", "privacy:secret-key"}})) {
+		t.Error("Contains() did not find an equal request")
+	}
+	if m.Contains(NewUnknownRequest(4, b)) || m.Contains(NewUnknownRequest(3, testRequest{kind: "classify.need", key: needKey{"other", "x"}})) {
+		t.Error("Contains() matched a request at another id or with another key")
+	}
+
+	if s := NewUnknownRequest(5, a).String(); !strings.Contains(s, "classify.need") || !strings.Contains(s, "(5)") {
+		t.Errorf("String() = %q; want the request kind and id", s)
+	}
+}
+
+func TestLabelUnknownNode(t *testing.T) {
+	a := testRequest{kind: "k", key: "a"}
+	b := testRequest{kind: "k", key: "b"}
+	unlabeled := MergeUnknowns(NewUnknownRequest(0, a), NewUnknownRequest(9, b))
+	labeled := LabelUnknownNode(4, unlabeled).(*Unknown)
+	if !reflect.DeepEqual(labeled.IDs(), []int64{4, 9}) {
+		t.Errorf("labeled IDs() = %v; want [4 9]", labeled.IDs())
+	}
+	if rs, _ := labeled.GetRequests(4); len(rs) != 1 || rs[0] != a {
+		t.Errorf("GetRequests(4) = %v; want [a]", rs)
+	}
+	if _, found := unlabeled.GetRequests(4); found {
+		t.Error("LabelUnknownNode() modified its input")
+	}
+	// Values without id-0 requests are returned unchanged.
+	attr := NewUnknown(2, NewAttributeTrail("x"))
+	if LabelUnknownNode(4, attr) != attr || LabelUnknownNode(4, labeled) != labeled || LabelUnknownNode(4, True) != True {
+		t.Error("LabelUnknownNode() changed a value with nothing to label")
+	}
+}
+
+func TestUnknownRequestKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b testRequest
+		same bool
+	}{
+		{"equal comparable keys", testRequest{"k", "x"}, testRequest{"k", "x"}, true},
+		{"different keys", testRequest{"k", "x"}, testRequest{"k", "y"}, false},
+		{"different kinds", testRequest{"k", "x"}, testRequest{"j", "x"}, false},
+		{"different key types", testRequest{"k", int64(1)}, testRequest{"k", 1}, false},
+		{"both nil keys", testRequest{"k", nil}, testRequest{"k", nil}, true},
+		{"one nil key", testRequest{"k", nil}, testRequest{"k", "x"}, false},
+		{"non-comparable keys", testRequest{"k", []string{"x"}}, testRequest{"k", []string{"x"}}, false},
+		{"interface field holding a slice", testRequest{"k", struct{ v any }{[]int{1}}}, testRequest{"k", struct{ v any }{[]int{1}}}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NewUnknownRequest(1, tc.a).Contains(NewUnknownRequest(1, tc.b)); got != tc.same {
+				t.Errorf("Contains() = %v; want %v", got, tc.same)
+			}
+		})
+	}
+}
+
+// TestRequestsDerivedFromGetRequests checks the documented relationship: Requests is the
+// concatenation of GetRequests(id) over IDs().
+func TestRequestsDerivedFromGetRequests(t *testing.T) {
+	a := testRequest{kind: "k", key: "a"}
+	b := testRequest{kind: "k", key: "b"}
+	c := testRequest{kind: "other", key: "c"}
+	u := MergeUnknowns(MergeUnknowns(NewUnknownRequest(7, a, b), NewUnknownRequest(2, c)), NewUnknown(5, nil))
+	var derived []UnknownRequest
+	for _, id := range u.IDs() {
+		rs, _ := u.GetRequests(id)
+		derived = append(derived, rs...)
+	}
+	if !reflect.DeepEqual(u.Requests(), derived) {
+		t.Errorf("Requests() = %v; want %v (GetRequests over IDs())", u.Requests(), derived)
+	}
+}

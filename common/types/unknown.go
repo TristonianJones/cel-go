@@ -146,9 +146,73 @@ func QualifyAttribute[T AttributeQualifier](attr *AttributeTrail, qualifier T) *
 	return attr
 }
 
-// Unknown type which collects expression ids which caused the current value to become unknown.
+// Unknown type which collects expression ids which caused the current value to become unknown,
+// along with any library-defined Requests that must be resolved before the value can be known.
 type Unknown struct {
 	attributeTrails map[int64][]*AttributeTrail
+	requests        map[int64][]UnknownRequest
+}
+
+// UnknownRequest is a library-defined item that makes a value unknown until a handler resolves it, such
+// as content that must be classified before a policy can decide. Attribute trails describe
+// missing inputs; requests describe work for the host to perform.
+//
+// Like attribute trails, requests are recorded against the id of the expression that produced
+// them. A function binding does not know its expression id, so it creates requests with id 0 and
+// the interpreter labels them with the id of the call (see LabelUnknownNode).
+//
+// Kind selects the handler responsible for the request. Key identifies the request within its
+// kind and should be comparable so that requests can be deduplicated. Unknown values do not deduplicate requests: the same request may be recorded
+// more than once (for example, once per comprehension iteration), and handlers deduplicate by
+// kind and key when they resolve a batch.
+type UnknownRequest interface {
+	Kind() UnknownRequestKind
+	Key() any
+}
+
+// UnknownRequestKind names a kind of UnknownRequest. Kinds form an open set: each library defines
+// constants for the kinds it creates, conventionally prefixed with the library's name (for
+// example "cel.async" for asynchronous function calls).
+type UnknownRequestKind string
+
+// NewUnknownRequest creates an unknown which is pending the given requests at expression id.
+// Nil requests are ignored.
+func NewUnknownRequest(id int64, reqs ...UnknownRequest) *Unknown {
+	var rs []UnknownRequest
+	for _, r := range reqs {
+		if r != nil {
+			rs = append(rs, r)
+		}
+	}
+	if len(rs) == 0 {
+		return &Unknown{}
+	}
+	return &Unknown{requests: map[int64][]UnknownRequest{id: rs}}
+}
+
+// LabelUnknownNode returns val unchanged unless it is an Unknown with requests recorded at id 0,
+// in which case it returns a copy with those requests moved to the given expression id. The
+// interpreter uses it to attribute requests created by function bindings to their call.
+func LabelUnknownNode(id int64, val ref.Val) ref.Val {
+	unk, ok := val.(*Unknown)
+	if !ok || id == 0 {
+		return val
+	}
+	unlabeled, found := unk.requests[0]
+	if !found {
+		return val
+	}
+	out := &Unknown{
+		attributeTrails: unk.attributeTrails,
+		requests:        make(map[int64][]UnknownRequest, len(unk.requests)),
+	}
+	for rid, rs := range unk.requests {
+		if rid != 0 {
+			out.requests[rid] = rs
+		}
+	}
+	out.requests[id] = append(slices.Clip(out.requests[id]), unlabeled...)
+	return out
 }
 
 // NewUnknown creates a new unknown at a given expression id for an attribute.
@@ -167,11 +231,14 @@ func NewUnknown(id int64, attr *AttributeTrail) *Unknown {
 //
 // Numeric identifiers are guaranteed to be in sorted order.
 func (u *Unknown) IDs() []int64 {
-	ids := make(int64Slice, len(u.attributeTrails))
-	i := 0
+	ids := make(int64Slice, 0, len(u.attributeTrails)+len(u.requests))
 	for id := range u.attributeTrails {
-		ids[i] = id
-		i++
+		ids = append(ids, id)
+	}
+	for id := range u.requests {
+		if _, found := u.attributeTrails[id]; !found {
+			ids = append(ids, id)
+		}
 	}
 	ids.Sort()
 	return ids
@@ -197,8 +264,48 @@ func (u *Unknown) HasUnknownFunction() bool {
 	return false
 }
 
-// Contains returns true if the input unknown is a subset of the current unknown.
+// GetRequests returns the requests, if any, recorded for a given expression id. It is the
+// primitive accessor for requests, parallel to GetAttributeTrails: walk IDs() and call
+// GetRequests to see which expression made each request.
+func (u *Unknown) GetRequests(id int64) ([]UnknownRequest, bool) {
+	rs, found := u.requests[id]
+	return slices.Clone(rs), found
+}
+
+// Requests returns every request the unknown is pending, ordered by expression id and then by
+// the order recorded. Requests are not deduplicated.
+//
+// Requests is a convenience derived from GetRequests: it is equivalent to concatenating
+// GetRequests(id) for each id in IDs(), and drops the expression ids. Use it when only the
+// requests matter, such as when handing them to the handlers for their kinds.
+func (u *Unknown) Requests() []UnknownRequest {
+	ids := make(int64Slice, 0, len(u.requests))
+	for id := range u.requests {
+		ids = append(ids, id)
+	}
+	ids.Sort()
+	var out []UnknownRequest
+	for _, id := range ids {
+		out = append(out, u.requests[id]...)
+	}
+	return out
+}
+
+// HasRequests reports whether the unknown is pending any requests.
+func (u *Unknown) HasRequests() bool {
+	return len(u.requests) > 0
+}
+
+// Contains returns true if the input unknown is a subset of the current unknown. Requests are
+// compared by kind and key.
 func (u *Unknown) Contains(other *Unknown) bool {
+	for id, ors := range other.requests {
+		for _, r := range ors {
+			if !containsRequest(u.requests[id], r) {
+				return false
+			}
+		}
+	}
 	for id, otherTrails := range other.attributeTrails {
 		trails, found := u.attributeTrails[id]
 		if !found || len(otherTrails) != len(trails) {
@@ -246,6 +353,14 @@ func (u *Unknown) String() string {
 			str.WriteString(fmt.Sprintf("%v (%d)", attrs[0], id))
 		} else {
 			str.WriteString(fmt.Sprintf("%v (%d)", attrs, id))
+		}
+	}
+	for id, rs := range u.requests {
+		for _, r := range rs {
+			if str.Len() != 0 {
+				str.WriteString(", ")
+			}
+			str.WriteString(fmt.Sprintf("%s(%v) (%d)", r.Kind(), r.Key(), id))
 		}
 	}
 	return str.String()
@@ -299,6 +414,13 @@ func MergeUnknowns(unk1, unk2 *Unknown) *Unknown {
 	out := &Unknown{
 		attributeTrails: make(map[int64][]*AttributeTrail, len(unk1.attributeTrails)+len(unk2.attributeTrails)),
 	}
+	if len(unk1.requests)+len(unk2.requests) > 0 {
+		out.requests = make(map[int64][]UnknownRequest, len(unk1.requests)+len(unk2.requests))
+		maps.Copy(out.requests, unk1.requests)
+		for id, rs := range unk2.requests {
+			out.requests[id] = append(slices.Clip(out.requests[id]), rs...)
+		}
+	}
 	maps.Copy(out.attributeTrails, unk1.attributeTrails)
 	for id, ats := range unk2.attributeTrails {
 		existing, found := out.attributeTrails[id]
@@ -316,6 +438,31 @@ func MergeUnknowns(unk1, unk2 *Unknown) *Unknown {
 		out.attributeTrails[id] = existing
 	}
 	return out
+}
+
+func containsRequest(reqs []UnknownRequest, r UnknownRequest) bool {
+	for _, e := range reqs {
+		if sameRequest(e, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameRequest reports whether a and b have the same kind and equal, comparable keys.
+func sameRequest(a, b UnknownRequest) bool {
+	if a.Kind() != b.Kind() {
+		return false
+	}
+	ka, kb := a.Key(), b.Key()
+	if ka == nil || kb == nil {
+		return ka == nil && kb == nil
+	}
+	va, vb := reflect.ValueOf(ka), reflect.ValueOf(kb)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return va.Equal(vb)
 }
 
 // int64Slice is an implementation of the sort.Interface

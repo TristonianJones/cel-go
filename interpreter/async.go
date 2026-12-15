@@ -112,7 +112,7 @@ func (fn *evalAsyncFunc) Exec(frame *ExecutionFrame) ref.Val {
 		return unk
 	}
 	result := frame.ComputeResult(fn.ID(), fn.Function(), fn.OverloadID(), fn.impl, argVals)
-	val := types.LabelErrNode(fn.id, result)
+	val := labelErrNode(fn.id, result)
 	if costs := frame.CostTracker(); costs != nil {
 		costs.EvalVarArgs(frame, fn.id, fn, argVals, val)
 	}
@@ -302,10 +302,14 @@ func (acs *asyncCallState) ResultOrUnknown() ref.Val {
 	}
 	acs.mu.RLock()
 	defer acs.mu.RUnlock()
-	if acs.result == nil && acs.started {
-		return types.NewUnknown(acs.callID, nil)
-	}
 	return acs.result
+}
+
+// pending reports whether the call has been launched but has not completed.
+func (acs *asyncCallState) pending() bool {
+	acs.mu.RLock()
+	defer acs.mu.RUnlock()
+	return acs.started && acs.result == nil
 }
 
 // SetResult sets the completed result for an asynchronous function call.
@@ -318,8 +322,8 @@ func (acs *asyncCallState) SetResult(res ref.Val) {
 	acs.result = res
 }
 
-// launch returns a call's cached result, or starts the call (subject to the launch limiter) and
-// returns an Unknown referencing its callID while the result is pending.
+// launch starts the call (subject to the launch limiter) unless it is already running or
+// complete, and reports whether the call is running or complete afterwards.
 //
 // Admission control: when a concurrency semaphore is configured, a launch slot is reserved with a
 // non-blocking send. If no slot is free the call is left unstarted and an Unknown is returned; the
@@ -328,21 +332,21 @@ func (acs *asyncCallState) SetResult(res ref.Val) {
 // blocking it here while completing calls block on an undrained completion channel would deadlock.
 // The slot is held by the launched goroutine and released when it exits, so the number of live
 // async goroutines is bounded by the semaphore capacity.
-func (t *asyncCallStateTracker) launch(ctx context.Context, acs *asyncCallState, observer AsyncObserver) ref.Val {
-	if res := acs.ResultOrUnknown(); res != nil {
-		return res
+func launch(ctx context.Context, acs *asyncCallState, observer AsyncObserver) bool {
+	if acs.ResultOrUnknown() != nil || acs.pending() {
+		return true
 	}
 	gate := acs.gate
 	if !gate.TryAcquire() {
-		return types.NewUnknown(acs.callID, nil)
+		return false
 	}
 	acs.mu.Lock()
 	if acs.started || acs.result != nil {
-		// Defensive: the evaluator is single-threaded so this should not happen, but if it does,
-		// return the reserved slot rather than leak it.
+		// Defensive: launches are not expected to race, but if they do, return the reserved
+		// slot rather than leak it.
 		acs.mu.Unlock()
 		gate.Release()
-		return types.NewUnknown(acs.callID, nil)
+		return true
 	}
 	acs.started = true
 	acs.mu.Unlock()
@@ -382,7 +386,7 @@ func (t *asyncCallStateTracker) launch(ctx context.Context, acs *asyncCallState,
 			acs.SetResult(types.WrapErr(context.Cause(ctx)))
 		}
 	}()
-	return types.NewUnknown(acs.callID, nil)
+	return true
 }
 
 // matches reports whether two call states refer to the same function, overload, and arguments.
@@ -465,11 +469,12 @@ var asyncCallStateTrackerPool = newAsyncCallTrackerPool()
 // asyncGate coordinates async call admission control and completion signaling.
 type asyncGate struct {
 	semaphore   chan struct{}
-	completions chan<- int64
+	completions chan int64
 	activeCalls atomic.Int32
+	calls       *asyncCallStateTracker
 }
 
-func newAsyncGate(maxConcurrency int, completions chan<- int64) *asyncGate {
+func newAsyncGate(maxConcurrency int, completions chan int64) *asyncGate {
 	var sem chan struct{}
 	if maxConcurrency > 0 {
 		sem = make(chan struct{}, maxConcurrency)
@@ -535,4 +540,125 @@ func (g *asyncGate) ActiveCalls() int {
 		return 0
 	}
 	return int(g.activeCalls.Load())
+}
+
+// AsyncCallKind is the kind of the UnknownRequest carried by an Unknown that is pending an
+// asynchronous function call.
+const AsyncCallKind types.UnknownRequestKind = "cel.async"
+
+// AsyncCallRequest is the UnknownRequest of a pending asynchronous function call. An evaluation
+// that depends on the call returns an Unknown carrying the request, labeled with the id of the
+// call expression. The handler for AsyncCallKind resolves it, typically by calling Launch and
+// waiting on the evaluation's completions, or by computing a result itself and calling Complete.
+type AsyncCallRequest struct {
+	acs      *asyncCallState
+	ctx      context.Context
+	observer AsyncObserver
+}
+
+func newAsyncCallRequest(acs *asyncCallState, ec *evalContext) *AsyncCallRequest {
+	return &AsyncCallRequest{acs: acs, ctx: ec.ctx, observer: ec.observer}
+}
+
+// Kind implements types.UnknownRequest.
+func (r *AsyncCallRequest) Kind() types.UnknownRequestKind { return AsyncCallKind }
+
+// Key implements types.UnknownRequest: requests for the same call share a key.
+func (r *AsyncCallRequest) Key() any { return r.acs }
+
+// CallID returns the identifier of the call within its evaluation.
+func (r *AsyncCallRequest) CallID() int64 { return r.acs.callID }
+
+// Function returns the name of the function being called.
+func (r *AsyncCallRequest) Function() string { return r.acs.function }
+
+// Overload returns the overload id being invoked.
+func (r *AsyncCallRequest) Overload() string { return r.acs.overload }
+
+// Args returns a copy of the call arguments.
+func (r *AsyncCallRequest) Args() []ref.Val { return append([]ref.Val(nil), r.acs.argVals...) }
+
+// Launch starts the call on its own goroutine with the bound implementation, subject to the
+// evaluation's concurrency limit, notifying the evaluation's observer and signaling the
+// evaluation's completions when it finishes. It reports whether the call is running or complete;
+// false means no launch slot was free and the call should be launched again after an in-flight
+// call completes.
+func (r *AsyncCallRequest) Launch() bool {
+	return launch(r.ctx, r.acs, r.observer)
+}
+
+// Invoke runs the bound implementation on the calling goroutine and returns its result. It does
+// not record the result: call Complete to do so. Invoke is for handlers that schedule calls
+// themselves rather than using Launch.
+func (r *AsyncCallRequest) Invoke(ctx context.Context) ref.Val {
+	ch := r.acs.impl(ctx, r.acs.argVals...)
+	if ch == nil {
+		return types.NewErrFromString(fmt.Sprintf("function %s returned an empty channel", r.acs.function))
+	}
+	select {
+	case res, ok := <-ch:
+		if !ok {
+			return types.NewErrFromString(fmt.Sprintf("function %s returned an empty channel", r.acs.function))
+		}
+		return res
+	case <-ctx.Done():
+		return types.WrapErr(context.Cause(ctx))
+	}
+}
+
+// Complete records the result of the call, which the next evaluation pass reads. A call that has
+// already completed keeps its first result.
+func (r *AsyncCallRequest) Complete(res ref.Val) {
+	if res == nil {
+		return
+	}
+	r.acs.mu.Lock()
+	defer r.acs.mu.Unlock()
+	if r.acs.result == nil {
+		r.acs.result = res
+	}
+}
+
+// Evaluation returns the state shared by the asynchronous calls of the request's evaluation.
+func (r *AsyncCallRequest) Evaluation() *AsyncEvaluation {
+	return &AsyncEvaluation{gate: r.acs.gate}
+}
+
+// String implements fmt.Stringer.
+func (r *AsyncCallRequest) String() string {
+	return fmt.Sprintf("%s#%d", r.acs.function, r.acs.callID)
+}
+
+// AsyncEvaluation exposes the asynchronous call state of one evaluation to the handler that
+// launches its calls.
+type AsyncEvaluation struct {
+	gate *asyncGate
+}
+
+// Completions receives the call id of each launched call as it finishes. It is nil when the
+// evaluation has no completion channel.
+func (e *AsyncEvaluation) Completions() <-chan int64 {
+	if e == nil || e.gate == nil || e.gate.completions == nil {
+		return nil
+	}
+	return e.gate.completions
+}
+
+// ActiveCalls returns the number of launched calls whose completions have not been received.
+func (e *AsyncEvaluation) ActiveCalls() int {
+	if e == nil {
+		return 0
+	}
+	return e.gate.ActiveCalls()
+}
+
+// Call returns the call with the given call id, or nil.
+func (e *AsyncEvaluation) Call(callID int64) AsyncCall {
+	if e == nil || e.gate == nil || e.gate.calls == nil {
+		return nil
+	}
+	if acs := e.gate.calls.getByID(callID); acs != nil {
+		return acs
+	}
+	return nil
 }

@@ -1185,7 +1185,7 @@ func (fn *evalLateBoundFunc) Exec(frame *ExecutionFrame) ref.Val {
 	// declaration promised a binding supplied at evaluation time, so a missing or mismatched
 	// binding is unambiguously an error.
 	if lateFn, found := fn.resolve(frame, argVals, strict); found {
-		res = types.LabelErrNode(fn.id, lateFn(argVals...))
+		res = labelErrNode(fn.id, lateFn(argVals...))
 	} else {
 		res = types.NewErrWithNodeID(fn.id, "no such overload: %s", fn.function)
 	}
@@ -2646,9 +2646,16 @@ func mergeBinaryUnknowns(lVal, rVal ref.Val) *types.Unknown {
 	return types.MergeUnknowns(lUnk, rUnk)
 }
 
+// labelErrNode attributes a function or constructor result to expression id: errors without a
+// node id, and unknown requests recorded at id 0, are labeled with id.
 func labelErrNode(id int64, val ref.Val) ref.Val {
-	if err, ok := val.(*types.Err); ok && err.NodeID() == 0 {
-		return types.LabelErrNode(id, err)
+	switch v := val.(type) {
+	case *types.Err:
+		if v.NodeID() == 0 {
+			return types.LabelErrNode(id, v)
+		}
+	case *types.Unknown:
+		return types.LabelUnknownNode(id, v)
 	}
 	return val
 }

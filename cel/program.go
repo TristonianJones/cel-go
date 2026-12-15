@@ -63,9 +63,17 @@ type Program interface {
 	//
 	// The vars value may either be an `Activation` or `map[string]any`.
 	//
+	// When a pass yields an unknown carrying UnknownRequests, ConcurrentEval gives each
+	// registered UnknownHandler (see UnknownHandlers) the requests of its kind, deduplicated by
+	// key, passing it the supplied context, and evaluates again once the handlers return.
+	// Pending asynchronous calls are requests of kind AsyncCallKind, resolved by a default handler
+	// unless another is registered. Evaluation ends when the result carries no requests with a
+	// handler, when no handler makes progress, or when the context ends.
+	//
 	// Liveness: ConcurrentEval relies on context cancellation to terminate. If an async function
-	// never returns and does not honor its context, and the supplied context has no deadline, the
-	// call will block indefinitely. Always pass a context with a deadline or cancellation.
+	// or handler never returns and does not honor its context, and the supplied context has no
+	// deadline, the call will block indefinitely. Always pass a context with a deadline or
+	// cancellation.
 	//
 	// Error handling is fail-fast: as soon as a re-evaluation pass yields an error, that error is
 	// returned and any still in-flight async calls are cancelled (their contexts are done) and
@@ -277,6 +285,9 @@ type prog struct {
 	asyncObserver             async.Observer
 	asyncCompletionBufferSize int
 	asyncMaxConcurrency       int
+
+	// unknownHandlers resolve unknown requests by kind during ConcurrentEval.
+	unknownHandlers map[UnknownKind]UnknownHandler
 }
 
 // scanOptTargets walks the AST once and reports whether the Optimize()
@@ -336,6 +347,14 @@ func newProgram(e *Env, a *ast.AST, opts []ProgramOption) (Program, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// Install the default handler for asynchronous calls unless one was registered.
+	if _, found := p.unknownHandlers[AsyncCallKind]; !found {
+		if p.unknownHandlers == nil {
+			p.unknownHandlers = map[UnknownKind]UnknownHandler{}
+		}
+		p.unknownHandlers[AsyncCallKind] = async.NewHandler(p.drainStrategy)
 	}
 
 	// Set the attribute factory after the options have been set.
@@ -714,74 +733,33 @@ func (p *prog) ConcurrentEval(ctx context.Context, input any) <-chan EvalResult 
 				return
 			}
 
-			// A concrete (non-unknown) result is final.
+			// A concrete result, or an unknown without requests, is final.
 			unk, isUnknown := out.(*types.Unknown)
-			if !isUnknown || !unk.HasUnknownFunction() {
+			if !isUnknown || !unk.HasRequests() {
 				resCh <- EvalResult{Val: out, EvalDetails: det, Err: nil}
 				return
 			}
 
-			// Post-execution dispatch: launch only the async calls required by the unknown result.
-			frame.DispatchPendingAsyncCalls(unk.IDs())
-
-			// The result depends on one or more unresolved async calls. Wait for completions and
-			// re-evaluate according to the configured drain strategy.
-			var batch []async.Call
-
-			// Wait for at least one completion (or cancellation).
-			select {
-			case id := <-completions:
-				if call := frame.AsyncCall(id); call != nil {
-					batch = append(batch, call)
-				}
-			case <-ctx.Done():
-				resCh <- EvalResult{Val: out, EvalDetails: det, Err: ctx.Err()}
+			// Give each handler the requests of its kind from this pass, then evaluate again.
+			// Requests that no handler can resolve make the evaluation fail.
+			batches := groupRequests(unk.Requests(), p.unknownHandlers)
+			if len(batches) == 0 {
+				errVal := unresolvedRequestsErr(unk)
+				resCh <- EvalResult{Val: errVal, EvalDetails: det, Err: errVal}
 				return
 			}
-
-			// Accumulate completions and consult the strategy.
-			var timer *time.Timer
-			reevaluate := false
-			for !reevaluate {
-				active := frame.ActiveAsyncCalls()
-				action := p.drainStrategy.NextAction(batch, active)
-				if action.Reevaluate {
-					break
-				}
-
-				var timeoutCh <-chan time.Time
-				if action.WaitDuration > 0 {
-					if timer == nil {
-						timer = time.NewTimer(action.WaitDuration)
-					} else {
-						if !timer.Stop() {
-							select {
-							case <-timer.C:
-							default:
-							}
-						}
-						timer.Reset(action.WaitDuration)
-					}
-					timeoutCh = timer.C
-				}
-
-				select {
-				case id := <-completions:
-					if call := frame.AsyncCall(id); call != nil {
-						batch = append(batch, call)
-					}
-				case <-timeoutCh:
-					reevaluate = true
-				case <-ctx.Done():
-					if timer != nil {
-						timer.Stop()
-					}
-					resCh <- EvalResult{Val: out, EvalDetails: det, Err: ctx.Err()}
-					return
-				}
-			}
-			if timer != nil {
-				timer.Stop()
+			progress, err := resolveBatches(ctx, p.unknownHandlers, batches)
+			switch {
+			case ctx.Err() != nil:
+				resCh <- EvalResult{Val: out, EvalDetails: det, Err: ctx.Err()}
+				return
+			case err != nil:
+				resCh <- EvalResult{Val: out, EvalDetails: det, Err: err}
+				return
+			case !progress:
+				errVal := unresolvedRequestsErr(unk)
+				resCh <- EvalResult{Val: errVal, EvalDetails: det, Err: errVal}
+				return
 			}
 		}
 	}()

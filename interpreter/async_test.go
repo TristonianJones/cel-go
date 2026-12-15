@@ -72,7 +72,7 @@ func awaitResult(t *testing.T, frame *ExecutionFrame, completions <-chan int64, 
 			return res
 		}
 		if unk, ok := res.(*types.Unknown); ok {
-			frame.DispatchPendingAsyncCalls(unk.IDs())
+			launchRequests(unk)
 		}
 		select {
 		case <-completions:
@@ -478,7 +478,7 @@ func TestAsyncObserverOnCancellation(t *testing.T) {
 
 	res := frame.ComputeResult(1, "fn", "fn_int", impl, []ref.Val{types.Int(1)})
 	if unk, ok := res.(*types.Unknown); ok {
-		frame.DispatchPendingAsyncCalls(unk.IDs())
+		launchRequests(unk)
 	}
 	if !types.IsUnknown(res) {
 		t.Fatalf("ComputeResult() got %v, wanted Unknown", res)
@@ -570,7 +570,7 @@ func TestLaunchAdmissionAndBounding(t *testing.T) {
 		for i := range total {
 			res := frame.ComputeResult(int64(i+1), "fn", "fn_int", impl, []ref.Val{types.Int(int64(i))})
 			if unk, ok := res.(*types.Unknown); ok {
-				frame.DispatchPendingAsyncCalls(unk.IDs())
+				launchRequests(unk)
 			}
 		}
 	}
@@ -623,7 +623,7 @@ func TestLaunchUnlimitedWhenNoSemaphore(t *testing.T) {
 	for i := range total {
 		res := frame.ComputeResult(int64(i+1), "fn", "fn_int", impl, []ref.Val{types.Int(int64(i))})
 		if unk, ok := res.(*types.Unknown); ok {
-			frame.DispatchPendingAsyncCalls(unk.IDs())
+			launchRequests(unk)
 		}
 	}
 	if got := frame.ActiveAsyncCalls(); got != total {
@@ -653,7 +653,7 @@ func TestAsyncCallStateCancellation(t *testing.T) {
 	}
 	res := frame.ComputeResult(1, "fn", "fn_int", blocking, []ref.Val{types.Int(1)})
 	if unk, ok := res.(*types.Unknown); ok {
-		frame.DispatchPendingAsyncCalls(unk.IDs())
+		launchRequests(unk)
 	}
 	if !types.IsUnknown(res) {
 		t.Fatalf("ComputeResult() = %v, wanted Unknown while pending", res)
@@ -823,7 +823,7 @@ func TestEvalAsyncFuncLifecycle(t *testing.T) {
 		t.Errorf("Exec() first call got %v, wanted Unknown", res)
 	}
 	if unk, ok := res.(*types.Unknown); ok {
-		frame.DispatchPendingAsyncCalls(unk.IDs())
+		launchRequests(unk)
 	}
 
 	// Now await completion and re-evaluate
@@ -1016,7 +1016,7 @@ loop:
 			break loop
 		}
 		if unk, ok := res.(*types.Unknown); ok {
-			frame.DispatchPendingAsyncCalls(unk.IDs())
+			launchRequests(unk)
 		}
 		select {
 		case <-completions:
@@ -1078,9 +1078,8 @@ func TestAsyncLaunchPanicRecovery(t *testing.T) {
 		panic("boom")
 	}, gate)
 
-	res := tracker.launch(ctx, acs, obs)
-	if !types.IsUnknown(res) {
-		t.Fatalf("launch() = %v, wanted Unknown", res)
+	if !launch(ctx, acs, obs) {
+		t.Fatal("launch() = false, wanted true")
 	}
 
 	callID := <-completions
@@ -1102,4 +1101,81 @@ func TestAsyncLaunchPanicRecovery(t *testing.T) {
 		t.Error("gate.TryAcquire() = false after panicked call completed, wanted true")
 	}
 	gate.Release()
+}
+
+// launchRequests launches the asynchronous calls an unknown is pending, as the default async
+// handler does.
+func launchRequests(unk *types.Unknown) {
+	for _, r := range unk.Requests() {
+		if ar, ok := r.(*AsyncCallRequest); ok {
+			ar.Launch()
+		}
+	}
+}
+
+func TestAsyncCallRequest(t *testing.T) {
+	frame, closeFrame := newTestFrame(t, t.Context())
+	defer closeFrame()
+	completions := make(chan int64, 1)
+	if err := frame.SetCompletions(completions); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	impl := asyncReturning(types.Int(42), &calls)
+	unk, ok := frame.ComputeResult(7, "fn", "fn_int", impl, []ref.Val{types.Int(1)}).(*types.Unknown)
+	if !ok {
+		t.Fatal("ComputeResult() did not return an unknown")
+	}
+	rs, _ := unk.GetRequests(0)
+	if len(rs) != 1 {
+		t.Fatalf("requests at id 0 = %v; want one, for the planner to label with the call id", rs)
+	}
+	req, ok := rs[0].(*AsyncCallRequest)
+	if !ok || req.Kind() != AsyncCallKind || req.Function() != "fn" || req.Overload() != "fn_int" ||
+		len(req.Args()) != 1 || req.CallID() == 0 {
+		t.Fatalf("request = %#v; want an AsyncCallRequest describing the call", rs[0])
+	}
+	// Requests for the same call share a key, so a handler sees each call once per pass.
+	again := frame.ComputeResult(7, "fn", "fn_int", impl, []ref.Val{types.Int(1)}).(*types.Unknown)
+	if rs2 := again.Requests(); rs2[0].Key() != req.Key() {
+		t.Error("requests for the same call have different keys")
+	}
+	// A handler may compute the result itself; the first recorded result wins.
+	if got := req.Invoke(t.Context()); got.Equal(types.Int(42)) != types.True || calls.Load() != 1 {
+		t.Errorf("Invoke() = %v after %d calls; want 42 after one call", got, calls.Load())
+	}
+	req.Complete(types.Int(42))
+	req.Complete(types.Int(0))
+	if got := frame.ComputeResult(7, "fn", "fn_int", impl, []ref.Val{types.Int(1)}); got.Equal(types.Int(42)) != types.True {
+		t.Errorf("ComputeResult() after Complete = %v; want 42", got)
+	}
+	if req.Launch() != true || frame.ActiveAsyncCalls() != 0 {
+		t.Error("Launch() of a completed call started it again")
+	}
+	// The evaluation view exposes the completions and calls of the request's evaluation.
+	ev := req.Evaluation()
+	if ev.Completions() == nil || ev.Call(req.CallID()) == nil || ev.Call(-1) != nil {
+		t.Error("Evaluation() does not expose the evaluation's completions and calls")
+	}
+	nilImpl := func(context.Context, ...ref.Val) <-chan ref.Val { return nil }
+	unk2 := frame.ComputeResult(8, "nil_fn", "nil_fn", nilImpl, nil).(*types.Unknown)
+	if got := unk2.Requests()[0].(*AsyncCallRequest).Invoke(t.Context()); !types.IsError(got) {
+		t.Errorf("Invoke() of an implementation returning nil = %v; want an error", got)
+	}
+}
+
+func TestDispatchPendingAsyncCallsByCallID(t *testing.T) {
+	frame, closeFrame := newTestFrame(t, t.Context())
+	defer closeFrame()
+	completions := make(chan int64, 1)
+	if err := frame.SetCompletions(completions); err != nil {
+		t.Fatal(err)
+	}
+	unk := frame.ComputeResult(3, "fn", "fn_int", asyncReturning(types.Int(5), nil), []ref.Val{types.Int(1)}).(*types.Unknown)
+	frame.DispatchPendingAsyncCalls([]int64{unk.Requests()[0].(*AsyncCallRequest).CallID()})
+	select {
+	case <-completions:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DispatchPendingAsyncCalls() did not launch the call")
+	}
 }

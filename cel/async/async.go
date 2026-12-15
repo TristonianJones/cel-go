@@ -241,3 +241,98 @@ func isRetryable(err *types.Err) bool {
 	}
 	return false
 }
+
+// Handler is the default handler for asynchronous function calls (interpreter.AsyncCallKind).
+// It launches the calls an evaluation pass depends on, subject to the program's concurrency
+// limit and observer, then waits for completions as its DrainStrategy dictates before the
+// program evaluates again.
+//
+// Programs install a Handler with the strategy from cel.ConcurrentDrainStrategy unless another
+// handler of interpreter.AsyncCallKind is registered with cel.UnknownHandlers.
+type Handler struct {
+	strategy DrainStrategy
+}
+
+// NewHandler returns a Handler that waits for completions according to strategy (DrainNone
+// when nil).
+func NewHandler(strategy DrainStrategy) *Handler {
+	if strategy == nil {
+		strategy = DrainNone()
+	}
+	return &Handler{strategy: strategy}
+}
+
+// Kind returns interpreter.AsyncCallKind.
+func (h *Handler) Kind() types.UnknownRequestKind { return interpreter.AsyncCallKind }
+
+// Resolve launches the requested calls and waits for at least one completion, and then for more
+// as the drain strategy dictates. It returns ctx.Err() if ctx ends first.
+func (h *Handler) Resolve(ctx context.Context, reqs []types.UnknownRequest) (bool, error) {
+	var ev *interpreter.AsyncEvaluation
+	for _, r := range reqs {
+		ar, ok := r.(*interpreter.AsyncCallRequest)
+		if !ok {
+			continue
+		}
+		ar.Launch()
+		if ev == nil {
+			ev = ar.Evaluation()
+		}
+	}
+	if ev == nil {
+		return false, nil
+	}
+	completions := ev.Completions()
+	if completions == nil {
+		return false, errors.New("asynchronous evaluation has no completion channel")
+	}
+	var batch []Call
+	receive := func(id int64) {
+		if call := ev.Call(id); call != nil {
+			batch = append(batch, call)
+		}
+	}
+	// Wait for at least one completion.
+	select {
+	case id := <-completions:
+		receive(id)
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	// Accumulate further completions until the strategy asks to re-evaluate.
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		action := h.strategy.NextAction(batch, ev.ActiveCalls())
+		if action.Reevaluate {
+			return true, nil
+		}
+		var timeout <-chan time.Time
+		if action.WaitDuration > 0 {
+			if timer == nil {
+				timer = time.NewTimer(action.WaitDuration)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(action.WaitDuration)
+			}
+			timeout = timer.C
+		}
+		select {
+		case id := <-completions:
+			receive(id)
+		case <-timeout:
+			return true, nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
