@@ -35,6 +35,11 @@ steps:
           -  '...'
           id: bazel-test
           waitFor: ['-']
+        - name: 'golang:1.26.10'
+          # vet and test the nested Go modules, including those outside the Bazel build
+          args: ['scripts/test-modules.sh', 'ext/a2a', 'ext/mcp', 'ext/classify', 'ext/classify/llamaguard', 'ext/classify/modelarmor', 'policy', 'tools/scanner']
+          id: go-test-modules
+          waitFor: ['-']
 timeout: 10m
 options:
         machineType: 'E2_HIGHCPU_32'

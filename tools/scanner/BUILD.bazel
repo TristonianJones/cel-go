@@ -1,0 +1,85 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+package(
+    default_visibility = ["//visibility:public"],
+    licenses = ["notice"],
+)
+
+go_library(
+    name = "go_default_library",
+    srcs = [
+        "engine.go",
+        "eval.go",
+        "ingest.go",
+        "links.go",
+        "main.go",
+        "ondemand.go",
+        "tiered.go",
+        "ui.go",
+    ],
+    embedsrcs = [
+        "index.html",
+    ],
+    importpath = "cel.dev/cel-go/tools/scanner",
+    deps = [
+        "//cel:go_default_library",
+        "//common/types:go_default_library",
+        "//common/types/ref:go_default_library",
+        "//common/types/traits:go_default_library",
+        "//ext:go_default_library",
+        "//ext/a2a:go_default_library",
+        "//ext/classify:go_default_library",
+        "//ext/classify/detect:go_default_library",
+        "//ext/mcp:go_default_library",
+        "//interpreter:go_default_library",
+        "//policy:go_default_library",
+        "@in_yaml_go_yaml_v3//:go_default_library",
+    ],
+)
+
+go_binary(
+    name = "scanner",
+    embed = [":go_default_library"],
+)
+
+go_test(
+    name = "go_default_test",
+    size = "small",
+    srcs = [
+        "engine_test.go",
+        "eval_test.go",
+        "policy_test.go",
+        "presets_test.go",
+        "tiered_test.go",
+    ],
+    data = [
+        "//ext/classify:testdata",
+    ],
+    embed = [":go_default_library"],
+    deps = [
+        "//cel:go_default_library",
+        "//common/env:go_default_library",
+        "//common/types:go_default_library",
+        "//common/types/ref:go_default_library",
+        "//ext:go_default_library",
+        "//ext/classify:go_default_library",
+        "//interpreter:go_default_library",
+        "//policy:go_default_library",
+        "//test:go_default_library",
+        "@in_yaml_go_yaml_v3//:go_default_library",
+    ],
+)

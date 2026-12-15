@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Skillscan • CEL Security Scanner & Policy Workbench</title>
+  <style>
+    :root {
+      --bg-page: #f5f2eb;
+      --bg-card: #ffffff;
+      --bg-subtle: #ede9df;
+      --bg-code: #1e2028;
+      --text-main: #1f1e1b;
+      --text-muted: #6e6a61;
+      --border: #dcd6c8;
+      --block-bg: #fbe5e3;
+      --block-border: #d9534f;
+      --block-pill: #c9302c;
+      --monitor-bg: #fdf3d7;
+      --monitor-border: #d59b28;
+      --monitor-pill: #b88214;
+      --allow-bg: #dff0d8;
+      --allow-pill: #2b7a3d;
+      --accent: #2b4c7e;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-page);
+      color: var(--text-main);
+      font-family: var(--font-sans);
+      font-size: 13px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      background: #e8e3d7;
+      border-bottom: 1px solid var(--border);
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 12px;
+      font-family: var(--font-mono);
+    }
+    .toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    select, button {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-main);
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button:hover { background: var(--bg-subtle); }
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    button.primary:hover { opacity: 0.92; }
+    button.active-toggle {
+      background: #1f1e1b;
+      color: #fff;
+      border-color: #1f1e1b;
+    }
+
+    .drop-banner {
+      margin: 14px 24px 0;
+      padding: 14px 20px;
+      border: 2px dashed #b9b19f;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.65);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: all 0.15s ease;
+      cursor: pointer;
+    }
+    .drop-banner.dragover {
+      border-color: var(--accent);
+      background: #e6eef8;
+    }
+    .drop-text {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 500;
+      color: #3d3a33;
+    }
+    .drop-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .diff-banner {
+      margin: 12px 24px 0;
+      padding: 14px 18px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid var(--border);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+      display: none;
+    }
+    .diff-banner.visible { display: block; }
+    .diff-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .diff-title {
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .diff-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      font-size: 12px;
+    }
+    .diff-col {
+      background: var(--bg-page);
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+    .diff-col-title {
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .rule-chip {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      margin: 2px 4px 2px 0;
+      background: #fff;
+      border: 1px solid var(--border);
+    }
+
+    .workbench {
+      margin: 12px 24px 0;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: none;
+    }
+    .workbench.open { display: block; }
+    .workbench-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+    }
+    .workbench-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+    }
+    .workbench-grid.compare-mode {
+      grid-template-columns: 1fr 1fr;
+    }
+    .policy-pane {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .policy-pane:last-child { border-right: none; }
+    .policy-pane-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .policy-editor {
+      width: 100%;
+      min-height: 250px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      padding: 12px;
+      background: var(--bg-code);
+      color: #f1f1f0;
+      border: 1px solid #343846;
+      border-radius: 6px;
+      resize: vertical;
+      tab-size: 2;
+    }
+    .compile-status {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 4px;
+    }
+    .compile-status.ok {
+      background: var(--allow-bg);
+      color: var(--allow-pill);
+    }
+    .compile-status.err {
+      background: var(--block-bg);
+      color: var(--block-pill);
+      white-space: pre-wrap;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 1fr 370px;
+      gap: 18px;
+      padding: 16px 24px 32px;
+      align-items: start;
+    }
+    @media (max-width: 1024px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .doc-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .doc-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #faf8f4;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .doc-meta-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .verdict-badge {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 4px;
+      color: #fff;
+      letter-spacing: 0.03em;
+    }
+    .verdict-badge.BLOCK { background: var(--block-pill); }
+    .verdict-badge.MONITOR { background: var(--monitor-pill); }
+    .verdict-badge.ALLOW { background: var(--allow-pill); }
+    .verdict-badge.ERROR { background: #6c757d; }
+
+    .doc-filename {
+      font-weight: 700;
+      font-size: 15px;
+      font-family: var(--font-mono);
+    }
+
+    .content-split {
+      display: grid;
+      grid-template-columns: 1fr;
+    }
+    .content-split.editing {
+      grid-template-columns: 1fr 1fr;
+    }
+    .raw-editor-pane {
+      display: none;
+      border-right: 1px solid var(--border);
+      flex-direction: column;
+    }
+    .content-split.editing .raw-editor-pane {
+      display: flex;
+    }
+    .pane-subbar {
+      padding: 6px 14px;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: flex;
+      justify-content: space-between;
+    }
+    .raw-textarea {
+      width: 100%;
+      min-height: 460px;
+      height: 100%;
+      border: none;
+      padding: 14px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      background: #fcfbf8;
+      color: var(--text-main);
+      resize: vertical;
+      outline: none;
+    }
+
+    .doc-lines {
+      padding: 12px 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.75;
+      overflow-x: auto;
+    }
+    .doc-line {
+      display: flex;
+      padding: 1px 16px 1px 0;
+    }
+    .doc-line:hover { background: rgba(0, 0, 0, 0.02); }
+    .line-no {
+      width: 44px;
+      min-width: 44px;
+      text-align: right;
+      padding-right: 14px;
+      color: #a59f93;
+      user-select: none;
+      font-size: 11px;
+    }
+    .line-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+      flex: 1;
+    }
+
+    .hl-span {
+      padding: 2px 4px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: box-shadow 0.12s ease;
+    }
+    .hl-span.BLOCK {
+      background: var(--block-bg);
+      border-bottom: 2px solid var(--block-border);
+    }
+    .hl-span.MONITOR {
+      background: var(--monitor-bg);
+      border-bottom: 2px solid var(--monitor-border);
+    }
+    .hl-span.selected {
+      box-shadow: 0 0 0 2px #1f1e1b;
+    }
+    .callout-pill {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      margin-left: 5px;
+      border-radius: 3px;
+      color: #fff;
+      vertical-align: middle;
+      letter-spacing: 0.04em;
+    }
+    .callout-pill.BLOCK { background: var(--block-pill); }
+    .callout-pill.MONITOR { background: var(--monitor-pill); }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .side-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .side-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin: 0 0 10px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .finding-item {
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+      cursor: pointer;
+      background: #faf9f5;
+      transition: all 0.12s;
+    }
+    .finding-item:hover, .finding-item.active {
+      border-color: #1f1e1b;
+      background: #fff;
+    }
+    .finding-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .finding-tag {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 12px;
+    }
+    .conf-bar-track {
+      height: 5px;
+      background: #e2ddd2;
+      border-radius: 3px;
+      overflow: hidden;
+      margin: 6px 0;
+    }
+    .conf-bar-fill { height: 100%; }
+    .conf-bar-fill.BLOCK { background: var(--block-pill); }
+    .conf-bar-fill.MONITOR { background: var(--monitor-pill); }
+
+    .trace-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 0;
+      border-bottom: 1px solid #eeeae0;
+      font-size: 12px;
+    }
+    .trace-row:last-child { border-bottom: none; }
+    .signal-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      margin: 0 5px 5px 0;
+    }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-title">Skillscan Workbench</span>
+      <span class="brand-sub">ext/classify + cel.dev/cel-go/policy</span>
+    </div>
+
+    <div class="toolbar-actions">
+      <label style="font-size:12px; color:var(--text-muted);">Sample:</label>
+      <select id="sample-select" onchange="onSelectSample(this.value)"></select>
+
+      <button id="btn-edit-content" class="active-toggle" onclick="toggleContentEditor()">✎ Type / Edit Document</button>
+      <button id="btn-workbench" class="primary" onclick="toggleWorkbench()">⚙ Edit / Compare Policies</button>
+    </div>
+  </header>
+
+  <div id="drop-banner" class="drop-banner" onclick="document.getElementById('file-input').click()">
+    <div class="drop-text">
+      <span>📂 <strong>Drop any file here to scan</strong> (.md, .yaml, .txt, .py, .sh) or click to browse</span>
+    </div>
+    <span class="drop-hint">Live classify.Scanner + CEL Policy evaluation</span>
+    <input type="file" id="file-input" style="display:none" onchange="handleFileSelect(event)" />
+  </div>
+
+  <section id="workbench" class="workbench open">
+    <div class="workbench-header">
+      <div style="display:flex; align-items:center; gap:12px;">
+        <strong>CEL Policy Workbench</strong>
+        <span style="font-size:12px; color:var(--text-muted);">Edit YAML rules directly to see how classification changes in real time</span>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button id="btn-compare-toggle" onclick="toggleComparePolicy()">+ Add / Compare Second Policy (Policy B)</button>
+        <button class="primary" onclick="runScan()">▶ Evaluate Policies</button>
+      </div>
+    </div>
+
+    <div id="workbench-grid" class="workbench-grid">
+      <div class="policy-pane">
+        <div class="policy-pane-bar">
+          <div>
+            <strong>Policy A (Primary)</strong>
+            <select id="preset-a" onchange="loadPreset('A', this.value)" style="margin-left:8px;"></select>
+          </div>
+          <button id="btn-view-a" class="active-toggle" onclick="setActivePolicyView('A')">Viewing Policy A Highlights</button>
+        </div>
+        <textarea id="policy-a-editor" class="policy-editor" spellcheck="false" oninput="scheduleScan()"></textarea>
+        <div id="status-a" class="compile-status ok">Ready</div>
+      </div>
+
+      <div id="policy-b-pane" class="policy-pane" style="display:none;">
+        <div class="policy-pane-bar">
+          <div>
+            <strong>Policy B (Comparison)</strong>
+            <select id="preset-b" onchange="loadPreset('B', this.value)" style="margin-left:8px;"></select>
+          </div>
+          <button id="btn-view-b" onclick="setActivePolicyView('B')">View Policy B Highlights</button>
+        </div>
+        <textarea id="policy-b-editor" class="policy-editor" spellcheck="false" oninput="scheduleScan()"></textarea>
+        <div id="status-b" class="compile-status ok">Ready</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="diff-banner" class="diff-banner">
+    <div class="diff-header">
+      <div class="diff-title">
+        <span>⚖ Policy Classification Comparison</span>
+        <span id="diff-summary-text" style="font-weight:400; color:var(--text-muted);"></span>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span>Policy A: <span id="diff-badge-a" class="verdict-badge ALLOW">ALLOW</span></span>
+        <span>vs</span>
+        <span>Policy B: <span id="diff-badge-b" class="verdict-badge BLOCK">BLOCK</span></span>
+      </div>
+    </div>
+    <div class="diff-grid">
+      <div class="diff-col">
+        <div class="diff-col-title">Triggered Only in Policy A</div>
+        <div id="diff-only-a"></div>
+      </div>
+      <div class="diff-col">
+        <div class="diff-col-title">Triggered Only in Policy B</div>
+        <div id="diff-only-b"></div>
+      </div>
+      <div class="diff-col">
+        <div class="diff-col-title">Triggered in Both Policies</div>
+        <div id="diff-both"></div>
+      </div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <div class="doc-card">
+      <div class="doc-header">
+        <div class="doc-meta-left">
+          <span id="main-verdict-badge" class="verdict-badge BLOCK">BLOCK</span>
+          <span id="doc-filename" class="doc-filename">pdf-digest/SKILL.md</span>
+          <span id="doc-quarantine" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);"></span>
+        </div>
+        <div style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">
+          Active Policy: <strong id="active-policy-label">Policy A</strong> • <span id="doc-line-count">0 lines</span>
+        </div>
+      </div>
+
+      <div id="content-split" class="content-split editing">
+        <div class="raw-editor-pane">
+          <div class="pane-subbar">
+            <span>Live Document Input (Type or Paste Here)</span>
+            <span>Auto-scans on edit</span>
+          </div>
+          <textarea id="raw-content-input" class="raw-textarea" spellcheck="false" oninput="scheduleScan()"></textarea>
+        </div>
+
+        <div>
+          <div class="pane-subbar">
+            <span>Security Scan & Inline Span Attribution</span>
+            <span id="span-count-label">0 findings</span>
+          </div>
+          <div id="doc-lines" class="doc-lines"></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="sidebar">
+      <div class="side-card">
+        <h3 class="side-title">
+          <span>Attributed Findings</span>
+          <span id="findings-badge" style="font-family:var(--font-mono);">0</span>
+        </h3>
+        <div id="findings-list"></div>
+      </div>
+
+      <div class="side-card">
+        <h3 class="side-title">Extracted Signals & Frontmatter</h3>
+        <div id="signals-container" style="margin-bottom:8px;"></div>
+        <div id="frontmatter-container" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);"></div>
+      </div>
+
+      <div class="side-card">
+        <h3 class="side-title">CEL Policy Decision Trace</h3>
+        <div id="trace-container"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    let presets = [];
+    let samples = [];
+    let compareActive = false;
+    let activePolicyView = 'A';
+    let lastScanResponse = null;
+    let selectedFindingId = null;
+    let scanTimer = null;
+
+    async function init() {
+      setupDragAndDrop();
+      const res = await fetch('/api/defaults');
+      const data = await res.json();
+      presets = data.policy_presets || [];
+      samples = data.sample_documents || [];
+
+      const sampleSel = document.getElementById('sample-select');
+      sampleSel.innerHTML = samples.map((s, idx) =>
+        '<option value="' + idx + '">' + escapeHTML(s.filename) + ' - ' + escapeHTML(s.description) + '</option>'
+      ).join('');
+
+      const presetOpts = presets.map((p, idx) =>
+        '<option value="' + idx + '">' + escapeHTML(p.name) + '</option>'
+      ).join('');
+      document.getElementById('preset-a').innerHTML = presetOpts;
+      document.getElementById('preset-b').innerHTML = presetOpts;
+
+      if (presets.length > 0) {
+        document.getElementById('policy-a-editor').value = presets[0].yaml;
+      }
+      if (presets.length > 1) {
+        document.getElementById('preset-b').value = "1";
+        document.getElementById('policy-b-editor').value = presets[1].yaml;
+      } else if (presets.length > 0) {
+        document.getElementById('policy-b-editor').value = presets[0].yaml;
+      }
+
+      if (samples.length > 0) {
+        loadSample(samples[0]);
+      }
+    }
+
+    function loadSample(sample) {
+      document.getElementById('doc-filename').textContent = sample.filename;
+      document.getElementById('raw-content-input').value = sample.content;
+      runScan();
+    }
+
+    function onSelectSample(idx) {
+      const s = samples[Number(idx)];
+      if (s) loadSample(s);
+    }
+
+    function loadPreset(which, idx) {
+      const p = presets[Number(idx)];
+      if (!p) return;
+      if (which === 'A') {
+        document.getElementById('policy-a-editor').value = p.yaml;
+      } else {
+        document.getElementById('policy-b-editor').value = p.yaml;
+      }
+      runScan();
+    }
+
+    function toggleContentEditor() {
+      const split = document.getElementById('content-split');
+      const btn = document.getElementById('btn-edit-content');
+      split.classList.toggle('editing');
+      btn.classList.toggle('active-toggle', split.classList.contains('editing'));
+    }
+
+    function toggleWorkbench() {
+      const wb = document.getElementById('workbench');
+      wb.classList.toggle('open');
+    }
+
+    function toggleComparePolicy() {
+      compareActive = !compareActive;
+      const grid = document.getElementById('workbench-grid');
+      const paneB = document.getElementById('policy-b-pane');
+      const btn = document.getElementById('btn-compare-toggle');
+      const diffBanner = document.getElementById('diff-banner');
+
+      grid.classList.toggle('compare-mode', compareActive);
+      paneB.style.display = compareActive ? 'flex' : 'none';
+      btn.textContent = compareActive ? 'Close Policy B Comparison' : '+ Add / Compare Second Policy (Policy B)';
+      btn.classList.toggle('active-toggle', compareActive);
+
+      if (!compareActive) {
+        activePolicyView = 'A';
+        diffBanner.classList.remove('visible');
+      }
+      runScan();
+    }
+
+    function setActivePolicyView(which) {
+      activePolicyView = which;
+      document.getElementById('btn-view-a').classList.toggle('active-toggle', which === 'A');
+      document.getElementById('btn-view-b').classList.toggle('active-toggle', which === 'B');
+      if (lastScanResponse) {
+        renderScanResponse(lastScanResponse);
+      }
+    }
+
+    function scheduleScan() {
+      if (scanTimer) clearTimeout(scanTimer);
+      scanTimer = setTimeout(runScan, 220);
+    }
+
+    async function runScan() {
+      const filename = document.getElementById('doc-filename').textContent || 'input.md';
+      const content = document.getElementById('raw-content-input').value;
+      const policyYamlA = document.getElementById('policy-a-editor').value;
+      const policyYamlB = document.getElementById('policy-b-editor').value;
+
+      const resp = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename,
+          content,
+          policy_yaml_a: policyYamlA,
+          policy_yaml_b: policyYamlB,
+          compare_active: compareActive
+        })
+      });
+
+      if (!resp.ok) return;
+      const data = await resp.json();
+      lastScanResponse = data;
+      renderScanResponse(data);
+    }
+
+    function renderScanResponse(data) {
+      updateCompileBadge('status-a', data.result_a);
+      if (compareActive && data.result_b) {
+        updateCompileBadge('status-b', data.result_b);
+        renderDiffBanner(data.diff);
+      } else {
+        document.getElementById('diff-banner').classList.remove('visible');
+      }
+
+      const activeResult = (compareActive && activePolicyView === 'B' && data.result_b)
+        ? data.result_b
+        : data.result_a;
+
+      document.getElementById('active-policy-label').textContent =
+        'Policy ' + activePolicyView + ' (' + activeResult.policy_name + ')';
+      document.getElementById('doc-line-count').textContent = data.line_count + ' lines';
+
+      const badge = document.getElementById('main-verdict-badge');
+      badge.textContent = activeResult.verdict;
+      badge.className = 'verdict-badge ' + activeResult.verdict;
+      document.getElementById('doc-quarantine').textContent =
+        (data.scan_error ? 'SCAN INCOMPLETE: ' + data.scan_error + ' • ' : '') + (activeResult.quarantine_status || '');
+
+      renderDocumentWithExactOffsets(data.full_content, activeResult.findings || []);
+      renderFindingsSidebar(activeResult.findings || []);
+      renderSignalsAndFrontmatter(data.signals || {}, data.frontmatter || {}, data.extracted_links || []);
+      renderDecisionTrace(activeResult.decision_trace || []);
+    }
+
+    function updateCompileBadge(id, res) {
+      const el = document.getElementById(id);
+      if (res.compile_error) {
+        el.className = 'compile-status err';
+        el.textContent = 'Compile Error: ' + res.compile_error;
+      } else {
+        el.className = 'compile-status ok';
+        el.textContent = 'Compiled (' + res.policy_name + ') • Verdict: ' + res.verdict + ' (' + (res.outputs || []).length + ' outputs)';
+      }
+    }
+
+    function renderDiffBanner(diff) {
+      const banner = document.getElementById('diff-banner');
+      if (!diff) {
+        banner.classList.remove('visible');
+        return;
+      }
+      banner.classList.add('visible');
+      document.getElementById('diff-summary-text').textContent = diff.diff_summary;
+
+      const ba = document.getElementById('diff-badge-a');
+      ba.textContent = diff.verdict_a;
+      ba.className = 'verdict-badge ' + diff.verdict_a;
+
+      const bb = document.getElementById('diff-badge-b');
+      bb.textContent = diff.verdict_b;
+      bb.className = 'verdict-badge ' + diff.verdict_b;
+
+      const renderChips = (arr) => (arr && arr.length)
+        ? arr.map(r => '<span class="rule-chip">' + escapeHTML(r) + '</span>').join('')
+        : '<span style="color:var(--text-muted); font-size:11px;">None</span>';
+
+      document.getElementById('diff-only-a').innerHTML = renderChips(diff.rules_only_in_a);
+      document.getElementById('diff-only-b').innerHTML = renderChips(diff.rules_only_in_b);
+      document.getElementById('diff-both').innerHTML = renderChips(diff.rules_in_both);
+    }
+
+    function renderDocumentWithExactOffsets(rawText, findings) {
+      const container = document.getElementById('doc-lines');
+      container.innerHTML = '';
+      document.getElementById('span-count-label').textContent = findings.length + ' highlighted span(s)';
+
+      const lines = rawText.split('\n');
+      let lineStartOffset = 0;
+
+      lines.forEach((lineText, idx) => {
+        const lineNum = idx + 1;
+        const lineEndOffset = lineStartOffset + lineText.length;
+
+        const lineFindings = findings
+          .filter(f => f.end > lineStartOffset && f.start < lineEndOffset)
+          .sort((a, b) => a.start - b.start);
+
+        let html = '';
+        if (lineFindings.length === 0) {
+          html = escapeHTML(lineText);
+        } else {
+          let cursor = lineStartOffset;
+          lineFindings.forEach(f => {
+            const segStart = Math.max(f.start, cursor);
+            const segEnd = Math.min(f.end, lineEndOffset);
+            if (segStart > cursor) {
+              html += escapeHTML(rawText.slice(cursor, segStart));
+            }
+            if (segEnd > segStart) {
+              const snippet = escapeHTML(rawText.slice(segStart, segEnd));
+              const isSelected = f.id === selectedFindingId ? 'selected' : '';
+              const showPill = segEnd >= f.end;
+              const pill = showPill ? '<span class="callout-pill ' + f.severity + '">' + f.severity + '</span>' : '';
+              html += '<span class="hl-span ' + f.severity + ' ' + isSelected + '" onclick="selectFinding(\'' + f.id + '\')">' + snippet + pill + '</span>';
+              cursor = segEnd;
+            }
+          });
+          if (cursor < lineEndOffset) {
+            html += escapeHTML(rawText.slice(cursor, lineEndOffset));
+          }
+        }
+
+        const row = document.createElement('div');
+        row.className = 'doc-line';
+        row.innerHTML = '<span class="line-no">' + lineNum + '</span><span class="line-text">' + (html || ' ') + '</span>';
+        container.appendChild(row);
+
+        lineStartOffset = lineEndOffset + 1;
+      });
+    }
+
+    function renderFindingsSidebar(findings) {
+      const list = document.getElementById('findings-list');
+      document.getElementById('findings-badge').textContent = findings.length;
+      if (findings.length === 0) {
+        list.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">No security or governance findings triggered for the active policy.</div>';
+        return;
+      }
+      list.innerHTML = findings.map(f => {
+        const activeCls = f.id === selectedFindingId ? 'active' : '';
+        const pct = Math.round((f.confidence || 0) * 100);
+        return '<div class="finding-item ' + activeCls + '" onclick="selectFinding(\'' + f.id + '\')">' +
+          '<div class="finding-top">' +
+            '<span class="finding-tag">' + escapeHTML(f.tag) + '</span>' +
+            '<span class="callout-pill ' + f.severity + '">' + f.severity + ' • ' + pct + '%</span>' +
+          '</div>' +
+          '<div class="conf-bar-track">' +
+            '<div class="conf-bar-fill ' + f.severity + '" style="width:' + pct + '%"></div>' +
+          '</div>' +
+          '<div style="font-size:11.5px; color:var(--text-main); margin-bottom:4px;">' + escapeHTML(f.explanation) + '</div>' +
+          '<div style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-muted);">' +
+            'Line ' + f.line_start + ' [' + f.start + '..' + f.end + '] • ' + escapeHTML(f.detector || f.rule) +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    function selectFinding(id) {
+      selectedFindingId = id;
+      if (lastScanResponse) {
+        renderScanResponse(lastScanResponse);
+      }
+    }
+
+    function renderSignalsAndFrontmatter(signals, fm, links) {
+      const signalsEl = document.getElementById('signals-container');
+      const keys = Object.keys(signals);
+      if (keys.length === 0) {
+        signalsEl.innerHTML = '<span style="color:var(--text-muted); font-size:12px;">No active signals</span>';
+      } else {
+        signalsEl.innerHTML = keys.map(k =>
+          '<span class="signal-pill"><strong>' + escapeHTML(k) + '</strong> ' + (signals[k] * 100).toFixed(0) + '%</span>'
+        ).join('');
+      }
+
+      const fmEl = document.getElementById('frontmatter-container');
+      const fmEntries = Object.entries(fm).map(([k, v]) => '<div>' + escapeHTML(k) + ': <strong>' + escapeHTML(String(v)) + '</strong></div>');
+      if (links && links.length > 0) {
+        fmEntries.push('<div style="margin-top:6px;">Links extracted: <strong>' + links.length + '</strong></div>');
+      }
+      fmEl.innerHTML = fmEntries.join('') || 'No YAML frontmatter metadata';
+    }
+
+    function renderDecisionTrace(trace) {
+      const el = document.getElementById('trace-container');
+      el.innerHTML = trace.map(t => {
+        const pillStyle = t.severity === 'ALLOW' ? 'background:var(--allow-pill);' : '';
+        const pillCls = t.severity === 'ALLOW' ? '' : t.severity;
+        return '<div class="trace-row">' +
+          '<div>' +
+            '<div style="font-weight:600; font-family:var(--font-mono);">' + escapeHTML(t.name) + '</div>' +
+            '<div style="color:var(--text-muted); font-size:11px;">' + escapeHTML(t.description) + '</div>' +
+          '</div>' +
+          '<span class="callout-pill ' + pillCls + '" style="' + pillStyle + '">' + escapeHTML(t.status) + '</span>' +
+        '</div>';
+      }).join('');
+    }
+
+    function setupDragAndDrop() {
+      const banner = document.getElementById('drop-banner');
+      window.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        banner.classList.add('dragover');
+      });
+      window.addEventListener('dragleave', () => {
+        banner.classList.remove('dragover');
+      });
+      window.addEventListener('drop', (e) => {
+        e.preventDefault();
+        banner.classList.remove('dragover');
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          readDroppedFile(e.dataTransfer.files[0]);
+        }
+      });
+    }
+
+    function handleFileSelect(e) {
+      if (e.target.files && e.target.files.length > 0) {
+        readDroppedFile(e.target.files[0]);
+      }
+    }
+
+    function readDroppedFile(file) {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        document.getElementById('doc-filename').textContent = file.name;
+        document.getElementById('raw-content-input').value = ev.target.result;
+        runScan();
+      };
+      reader.readAsText(file);
+    }
+
+    function escapeHTML(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    init();
+  </script>
+</body>
+</html>
