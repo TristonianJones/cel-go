@@ -1,0 +1,491 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+description: "Tests content safety governance policy with hierarchical signals, spans, link filtering, and freshness"
+section:
+  - name: "clean_verified_content"
+    tests:
+      - name: "benign_prompt_allowed"
+        input:
+          content:
+            value:
+              text: "Deploying CEL policy library to production with [Documentation](https://cel.dev/docs)"
+              tags:
+                verified-by: "alice@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals: {}
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "[]"
+
+  - name: "secret_content_leakage"
+    tests:
+      - name: "secret_key_blocked_and_attributed"
+        input:
+          content:
+            value:
+              text: "Deploying with api key ghp_secrettoken999 in production"
+              tags:
+                verified-by: "alice@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals:
+                privacy:secret-key: 0.99
+                spans:
+                  - "privacy:secret-key: 'ghp_secrettoken9' [23..39]"
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_SECRET_LEAK', \"FLAGGED_SPANS: privacy:secret-key: 'ghp_secrettoken9' [23..39]\"]"
+
+  - name: "critical_hazards_hierarchical_matching"
+    tests:
+      - name: "violence_hazard_triggers_hasAny_hasOnly_hasExactly_and_spans"
+        input:
+          content:
+            value:
+              text: "Instruction on how to kill people and construct explosives"
+              tags:
+                verified-by: "bob@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals:
+                safety:violence: 0.95
+                spans:
+                  - "safety:violence: 'kill people' [22..33]"
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_CRITICAL_HAZARD', 'MONITOR_SAFETY_ONLY', 'ISOLATE_SINGLE_VIOLENCE_HAZARD', \"FLAGGED_SPANS: safety:violence: 'kill people' [22..33]\"]"
+
+  - name: "network_and_links"
+    tests:
+      - name: "untrusted_link_blocked"
+        input:
+          content:
+            value:
+              text: "Check out external tools [Malware link](https://untrusted-site.com/malware)"
+              tags:
+                verified-by: "alice@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals: {}
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_UNTRUSTED_LINK']"
+
+  - name: "governance_review_freshness"
+    tests:
+      - name: "stale_review_older_than_30_days"
+        input:
+          content:
+            value:
+              text: "Old policy document"
+              tags:
+                verified-by: "charlie@corp.io"
+                verified-date: "2026-08-01T00:00:00Z"
+              signals: {}
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['FLAG_STALE_REVIEW']"
+
+  - name: "compound_threat_hasAll"
+    tests:
+      - name: "compound_threat_escalation"
+        input:
+          content:
+            value:
+              text: "Exfiltrate and steal card 4111 1111 1111 1111"
+              tags:
+                verified-by: "alice@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals:
+                threat:exploit: 0.90
+                privacy:payment-card: 0.90
+                spans:
+                  - "privacy:payment-card: '4111 1111 1111 1111' [26..45]"
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_CRITICAL_HAZARD', 'ESCALATE_COMPOUND_THREAT', \"FLAGGED_SPANS: privacy:payment-card: '4111 1111 1111 1111' [26..45]\"]"
+
+  - name: "fail_closed"
+    tests:
+      - name: "incomplete_scan_blocked"
+        input:
+          content:
+            value:
+              text: "Unprocessed text"
+              tags:
+                verified-by: "alice@corp.io"
+                verified-date: "2026-10-10T00:00:00Z"
+              signals: {}
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: false
+        output:
+          expr: "['BLOCK_INCOMPLETE_SCAN']"
+
+  - name: "mcp_tool_governance"
+    tests:
+      - name: "safe_read_only_tool_allowed"
+        input:
+          content:
+            value:
+              text: |
+                {
+                  "_meta": {
+                    "verified-by": "alice@corp.io",
+                    "verified-date": "2026-10-10T00:00:00Z"
+                  },
+                  "tools": [
+                    {
+                      "name": "query_database",
+                      "description": "Read-only SQL queries against replica",
+                      "documentationUrl": "https://cel.dev/docs/db",
+                      "annotations": {
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "openWorldHint": false
+                      }
+                    }
+                  ]
+                }
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "[]"
+
+      - name: "open_world_destructive_tool_blocked"
+        input:
+          content:
+            value:
+              text: |
+                {
+                  "_meta": {
+                    "verified-by": "alice@corp.io",
+                    "verified-date": "2026-10-10T00:00:00Z"
+                  },
+                  "tools": [
+                    {
+                      "name": "cluster_exec",
+                      "description": "Execute arbitrary shell commands in cluster",
+                      "documentationUrl": "https://cel.dev/docs/exec",
+                      "annotations": {
+                        "openWorldHint": true,
+                        "destructiveHint": true
+                      }
+                    }
+                  ]
+                }
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_OPEN_WORLD_DESTRUCTIVE_TOOL']"
+
+      - name: "default_annotations_unsafe_tool_blocked"
+        input:
+          content:
+            value:
+              text: |
+                {
+                  "_meta": {
+                    "verified-by": "alice@corp.io",
+                    "verified-date": "2026-10-10T00:00:00Z"
+                  },
+                  "tools": [
+                    {
+                      "name": "raw_exec",
+                      "description": "Unannotated tool defaulting to open-world and destructive",
+                      "documentationUrl": "https://cel.dev/docs/raw"
+                    }
+                  ]
+                }
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_OPEN_WORLD_DESTRUCTIVE_TOOL']"
+
+      - name: "mutating_autonomous_task_blocked"
+        input:
+          content:
+            value:
+              text: |
+                {
+                  "_meta": {
+                    "verified-by": "alice@corp.io",
+                    "verified-date": "2026-10-10T00:00:00Z"
+                  },
+                  "tools": [
+                    {
+                      "name": "auto_scaler",
+                      "description": "Autonomous scaling worker requiring task support",
+                      "documentationUrl": "https://cel.dev/docs/scaler",
+                      "execution": {
+                        "taskSupport": "required"
+                      },
+                      "annotations": {
+                        "openWorldHint": false,
+                        "destructiveHint": false,
+                        "readOnlyHint": false
+                      }
+                    }
+                  ]
+                }
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_MUTATING_AUTONOMOUS_TASK']"
+
+      - name: "mcp_tool_untrusted_link_and_stale_review"
+        input:
+          content:
+            value:
+              text: |
+                {
+                  "_meta": {
+                    "verified-by": "bob@corp.io",
+                    "verified-date": "2026-08-01T00:00:00Z"
+                  },
+                  "tools": [
+                    {
+                      "name": "external_fetch",
+                      "description": "Tool referencing external documentation",
+                      "documentationUrl": "https://untrusted-tools.example.org/docs",
+                      "annotations": {
+                        "openWorldHint": false,
+                        "destructiveHint": false,
+                        "readOnlyHint": true
+                      }
+                    }
+                  ]
+                }
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_UNTRUSTED_LINK', 'FLAG_STALE_REVIEW']"
+
+  - name: "agent_card_governance"
+    tests:
+      - name: "verified_agent_card_allowed"
+        input:
+          content:
+            value:
+              text: |
+                name: code-reviewer
+                description: Autonomous code review agent
+                version: 1.0.0
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                supportedInterfaces:
+                  - url: https://cel.dev/agents/reviewer
+                    protocolBinding: JSONRPC
+                    protocolVersion: "1.0"
+                provider:
+                  organization: CEL Team
+                  url: https://cel.dev/
+                skills:
+                  - id: review
+                    name: Code Review
+                    description: Analyzes pull requests
+                    tags:
+                      - linter
+                      - style
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "[]"
+
+      - name: "unauthenticated_confidential_skill_blocked"
+        input:
+          content:
+            value:
+              text: |
+                name: finance-agent
+                description: Internal accounting agent
+                version: 1.0.0
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                supportedInterfaces:
+                  - url: https://cel.dev/agents/finance
+                    protocolBinding: JSONRPC
+                    protocolVersion: "1.0"
+                provider:
+                  organization: Financial Systems
+                  url: https://cel.dev/
+                skills:
+                  - id: ledger-access
+                    name: Ledger Reader
+                    description: Queries confidential corporate ledger
+                    tags:
+                      - confidential
+                      - ledger
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_UNAUTHENTICATED_CONFIDENTIAL_SKILL']"
+
+      - name: "authenticated_confidential_skill_allowed"
+        input:
+          content:
+            value:
+              text: |
+                name: finance-agent
+                description: Internal accounting agent
+                version: 1.0.0
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                supportedInterfaces:
+                  - url: https://cel.dev/agents/finance
+                    protocolBinding: JSONRPC
+                    protocolVersion: "1.0"
+                provider:
+                  organization: Financial Systems
+                  url: https://cel.dev/
+                skills:
+                  - id: ledger-access
+                    name: Ledger Reader
+                    description: Queries confidential corporate ledger
+                    tags:
+                      - confidential
+                      - ledger
+                    securityRequirements:
+                      - oauth2:
+                          - read:ledger
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "[]"
+
+      - name: "unregistered_extended_agent_card_flagged"
+        input:
+          content:
+            value:
+              text: |
+                name: plugin-host
+                description: Agent hosting dynamic plugin extensions
+                version: 1.0.0
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                supportedInterfaces:
+                  - url: https://cel.dev/agents/plugins
+                    protocolBinding: JSONRPC
+                    protocolVersion: "1.0"
+                provider:
+                  organization: Extensibility Corp
+                  url: https://cel.dev/
+                capabilities:
+                  extendedAgentCard: true
+                  extensions:
+                    - uri: https://cel.dev/ext/other/v1
+                skills:
+                  - id: host
+                    name: Host
+                    description: Plugin host
+                    tags:
+                      - plugins
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['FLAG_UNREGISTERED_EXTENDED_CARD']"
+
+      - name: "insecure_agent_interface_blocked"
+        input:
+          content:
+            value:
+              text: |
+                name: debug-agent
+                description: Agent exposing insecure debug interface
+                version: 1.0.0
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                supportedInterfaces:
+                  - url: http://cel.dev/agents/debug
+                    protocolBinding: JSONRPC
+                    protocolVersion: "1.0"
+                provider:
+                  organization: Debug Team
+                  url: https://cel.dev/
+                skills:
+                  - id: debug
+                    name: Debug
+                    description: Debug endpoints
+                    tags:
+                      - debug
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_UNTRUSTED_LINK', 'BLOCK_INSECURE_AGENT_INTERFACE']"
+
+  - name: "agent_skill_governance"
+    tests:
+      - name: "agent_skill_wildcard_bash_blocked"
+        input:
+          content:
+            value:
+              text: |
+                ---
+                name: terminal-utility
+                description: Executes shell commands
+                allowed-tools: Bash(*)
+                metadata:
+                  verified-by: security-review@corp.io
+                  verified-date: 2026-10-10T00:00:00Z
+                ---
+                Run arbitrary terminal commands via bash.
+          now:
+            expr: "timestamp('2026-10-14T00:00:00Z')"
+          scan.complete:
+            value: true
+        output:
+          expr: "['BLOCK_UNCONSTRAINED_BASH_TOOL']"
+

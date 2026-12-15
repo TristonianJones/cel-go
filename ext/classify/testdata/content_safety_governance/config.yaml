@@ -1,0 +1,39 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: content_safety_governance
+extensions:
+  - name: "strings"
+    version: latest
+variables:
+  - name: "content"
+    type:
+      type_name: "content.Content"
+  - name: "tools"
+    type:
+      type_name: "list"
+      params:
+        - type_name: "mcp.Tool"
+  - name: "agent_card"
+    type:
+      type_name: "a2a.AgentCard"
+  - name: "skill"
+    type:
+      type_name: "markdown.Content"
+  - name: "now"
+    type:
+      type_name: "google.protobuf.Timestamp"
+  - name: "scan.complete"
+    type:
+      type_name: "bool"

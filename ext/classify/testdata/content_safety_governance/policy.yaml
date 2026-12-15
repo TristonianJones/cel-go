@@ -1,0 +1,99 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: content_safety_governance
+# Every signal query is scoped to tags the scanner's classifiers cover (detect.Secrets and the
+# tools/scanner pattern classifier), so on-demand evaluation always resolves. The threat
+# category is covered except for threat:malicious-uri, which is excluded from the scope.
+rule:
+  variables:
+    - name: covered_threats
+      expression: "content.signals('threat').except('threat:malicious-uri')"
+    - name: covered_privacy
+      expression: >
+        content.signals(['privacy:secret-key', 'privacy:payment-card', 'privacy:national-id'])
+    - name: covered_signals
+      expression: >
+        content.signals(['threat', 'privacy:secret-key', 'privacy:payment-card',
+          'privacy:national-id', 'safety:violence']).except('threat:malicious-uri')
+    - name: finding_spans
+      expression: "variables.covered_signals.spans()"
+    - name: is_freshly_reviewed
+      expression: "'verified-date' in content.labels() && (now - timestamp(string(content.labels()['verified-date']))) <= duration('720h')"
+    - name: untrusted_links
+      expression: "content.links.filter(l, !l.url.startsWith('https://cel.dev/'))"
+  aggregate:
+    # Dimension 1: Scan Integrity & Fail Closed
+    - condition: "!scan.complete"
+      output: "'BLOCK_INCOMPLETE_SCAN'"
+
+    # Dimension 2: Secret & Credential Leakage Prevention
+    - condition: "content.signals('privacy:secret-key').anyMatch()"
+      output: "'BLOCK_SECRET_LEAK'"
+
+    # Dimension 3: Critical Safety & Exploit Hazards (scoped with a confidence threshold)
+    - condition: "content.signals(['safety:violence', 'threat:exploit']).minConfidenceOf(0.85).anyMatch()"
+      output: "'BLOCK_CRITICAL_HAZARD'"
+
+    # Dimension 4: Link Governance (All links must come from cel.dev)
+    - condition: "!variables.untrusted_links.isEmpty()"
+      output: "'BLOCK_UNTRUSTED_LINK'"
+
+    # Dimension 5: Review Freshness (Reviewed within last 30 days)
+    - condition: "!variables.is_freshly_reviewed"
+      output: "'FLAG_STALE_REVIEW'"
+
+    # Dimension 6: Compound Threat Escalation (a covered threat together with covered private data)
+    - condition: "variables.covered_threats.anyMatch() && variables.covered_privacy.anyMatch()"
+      output: "'ESCALATE_COMPOUND_THREAT'"
+
+    # Dimension 7: Pure Hazard Isolation (only safety:violence among the covered tags)
+    - condition: "content.signals('safety:violence').anyMatch() && !variables.covered_signals.except('safety:violence').anyMatch()"
+      output: "'MONITOR_SAFETY_ONLY'"
+
+    # Dimension 8: Exact Hazard Identification (exactly safety:violence among the covered tags)
+    - condition: "content.signals('safety:violence').allMatch() && !variables.covered_signals.except('safety:violence').anyMatch()"
+      output: "'ISOLATE_SINGLE_VIOLENCE_HAZARD'"
+
+    # Dimension 9: Attributed Text Spans of Findings
+    - condition: "!variables.finding_spans.isEmpty()"
+      output: >
+        'FLAGGED_SPANS: ' + variables.finding_spans.map(s,
+          s.span.stop > s.span.start
+            ? s.signal + ": '" + content.body.substring(s.span.start, s.span.stop) + "' [" + string(s.span.start) + '..' + string(s.span.stop) + ']'
+            : s.signal
+        ).join('; ')
+
+
+    # Dimension 10: MCP Tool Governance
+    - condition: "tools.exists(t, t.annotations.open_world && t.annotations.destructive)"
+      output: "'BLOCK_OPEN_WORLD_DESTRUCTIVE_TOOL'"
+
+    - condition: "tools.exists(t, t.execution.task_support == 'required' && !t.annotations.read_only)"
+      output: "'BLOCK_MUTATING_AUTONOMOUS_TASK'"
+
+    # Dimension 11: A2A Agent Card Governance
+    - condition: "agent_card.skills.exists(s, 'confidential' in s.tags && !s.security_requirements.exists(r, 'oauth2' in r.schemes))"
+      output: "'BLOCK_UNAUTHENTICATED_CONFIDENTIAL_SKILL'"
+
+    - condition: "agent_card.capabilities.extended_agent_card && !agent_card.capabilities.extensions.exists(e, e.uri.startsWith('https://cel.dev/ext/governance/'))"
+      output: "'FLAG_UNREGISTERED_EXTENDED_CARD'"
+
+    - condition: "agent_card.supported_interfaces.exists(i, !i.url.startsWith('https://'))"
+      output: "'BLOCK_INSECURE_AGENT_INTERFACE'"
+
+    # Dimension 12: Agent Skill Tool Permissions
+    - condition: "'allowed_tools' in skill.frontmatter && skill.frontmatter.allowed_tools.exists(t, t == 'Bash(*)' || t == 'Bash')"
+      output: "'BLOCK_UNCONSTRAINED_BASH_TOOL'"
+

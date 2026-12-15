@@ -1,0 +1,72 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+package(
+    default_visibility = ["//visibility:public"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+go_library(
+    name = "go_default_library",
+    srcs = [
+        "annotate.go",
+        "dictionary.go",
+        "governance.go",
+        "library.go",
+        "scanner.go",
+        "session.go",
+        "signals.go",
+        "span.go",
+        "spec.go",
+        "tagkey.go",
+        "validator.go",
+    ],
+    importpath = "cel.dev/cel-go/ext/classify",
+    deps = [
+        "//cel:go_default_library",
+        "//common/ast:go_default_library",
+        "//common/cost:go_default_library",
+        "//common/functions:go_default_library",
+        "//common/operators:go_default_library",
+        "//common/types:go_default_library",
+        "//common/types/ref:go_default_library",
+        "//common/types/traits:go_default_library",
+        "//ext:go_default_library",
+        "//ext/a2a:go_default_library",
+        "//ext/mcp:go_default_library",
+    ],
+)
+
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/**"]),
+)
+
+go_test(
+    name = "go_default_test",
+    size = "small",
+    srcs = [
+        "coverage_test.go",
+        "dictionary_test.go",
+        "governance_test.go",
+        "group_test.go",
+        "library_test.go",
+        "limits_test.go",
+        "scanner_test.go",
+        "scope_test.go",
+        "session_test.go",
+        "signals_test.go",
+        "tagkey_test.go",
+    ],
+    data = glob(["testdata/**"]),
+    embed = [
+        ":go_default_library",
+    ],
+    deps = [
+        "//cel:go_default_library",
+        "//common/types:go_default_library",
+        "//common/types/ref:go_default_library",
+        "//ext:go_default_library",
+        "//ext/a2a:go_default_library",
+        "//ext/mcp:go_default_library",
+    ],
+)

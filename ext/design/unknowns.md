@@ -11,7 +11,7 @@ CEL's `types.Unknown` describes **missing input**: attribute trails for variable
 not supplied, as used by partial evaluation. Some extensions need a second kind of "not known
 yet": **work outside the evaluation** that must be done before an expression can decide. Examples:
 
-- content that must be classified before `skill.signals([...]).hasValue()` can answer;
+- content that must be classified before `skill.signals([...]).anyMatch()` can answer;
 - an asynchronous function call whose result has not arrived.
 
 Before this proposal, these needs were handled in two unrelated ways:
