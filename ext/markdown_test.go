@@ -419,3 +419,22 @@ func TestMarkdownReferenceLinks(t *testing.T) {
 		})
 	}
 }
+func TestMarkdownHelpers(t *testing.T) {
+	md := "# Demo\n\n- [local](scripts/run.py)\n- [ext](https://cel.dev/)\n- ![img](assets/pic.png)\n- ![data](data:image/png;base64,abc)\n\n```python\nprint('hi')\n```\n"
+	doc, err := ParseMarkdown(md)
+	if err != nil {
+		t.Fatalf("ParseMarkdown() failed: %v", err)
+	}
+	if len(doc.Links) != 2 || !doc.Links[0].IsRelative() || doc.Links[1].IsRelative() {
+		t.Errorf("unexpected link IsRelative results: %+v", doc.Links)
+	}
+	if len(doc.Images) != 2 || !doc.Images[0].IsRelative() || doc.Images[1].IsRelative() {
+		t.Errorf("unexpected image IsRelative results: %+v", doc.Images)
+	}
+	if len(doc.CodeBlocks) != 1 || strings.TrimSpace(doc.CodeBlockText(doc.CodeBlocks[0])) != "print('hi')" {
+		t.Errorf("unexpected CodeBlockText: %q", doc.CodeBlockText(doc.CodeBlocks[0]))
+	}
+	if IsRelativeRef("#section") || IsRelativeRef("/abs/path") || IsRelativeRef("") {
+		t.Error("expected anchor, absolute path, and empty string not to be relative")
+	}
+}

@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Unlike CommonMark rendering parsers such as github.com/yuin/goldmark, this implementation is
-// inspection-based, prioritizing content extraction (frontmatter, links, images, code blocks, and
-// exact character/byte spans) over full document tree structure. Keeping the parser purpose-built
-// also avoids adding external dependency overhead to cel-go.
-
 package ext
 
 import (
@@ -25,7 +20,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -44,15 +38,16 @@ const maxMDSize = maxParseSize // 10MB maximum allowed Markdown input size
 // Markdown section kinds. Sections partition MarkdownDocument.Body: every byte belongs to
 // exactly one section.
 const (
-	MarkdownSectionText       = "text"
-	MarkdownSectionHeading    = "heading"
-	MarkdownSectionBlockquote = "blockquote"
-	MarkdownSectionCodeBlock  = "code_block"
+	MarkdownSectionText       = SectionText
+	MarkdownSectionHeading    = SectionHeading
+	MarkdownSectionBlockquote = SectionBlockquote
+	MarkdownSectionCodeBlock  = SectionCodeBlock
 )
 
-// Markdown returns a cel.EnvOption which declares the `markdown.Content` type and the
-// `markdown.parse` functions for parsing Markdown text or `bytes` into structured
-// content with YAML frontmatter, body text, sections, code blocks, links, and images.
+// Markdown returns a cel.EnvOption which declares the `markdown.Content` type (composing
+// `ContentTypes()` for `content.TextSpan`, `content.Link`, `content.Image`, `content.CodeBlock`,
+// and `content.Section`) and the `markdown.parse` functions for parsing Markdown text or `bytes`
+// into structured content with YAML frontmatter, body text, sections, code blocks, links, and images.
 //
 // This library requires `cel.OptionalTypes()`.
 //
@@ -96,71 +91,32 @@ var (
 	MarkdownContentType = cel.ObjectType("markdown.Content")
 	// MarkdownDocumentType is an alias for MarkdownContentType.
 	MarkdownDocumentType = MarkdownContentType
-	// MarkdownSpanType is the CEL type of a half-open character and byte interval in a Markdown body.
-	MarkdownSpanType = cel.ObjectType("markdown.Span")
-	// MarkdownLinkType is the CEL type of an extracted Markdown or HTML link.
-	MarkdownLinkType = cel.ObjectType("markdown.Link")
-	// MarkdownImageType is the CEL type of an extracted Markdown or HTML image.
-	MarkdownImageType = cel.ObjectType("markdown.Image")
-	// MarkdownCodeBlockType is the CEL type of an extracted fenced or indented code block.
-	MarkdownCodeBlockType = cel.ObjectType("markdown.CodeBlock")
-	// MarkdownSectionType is the CEL type of a structural section of a Markdown body.
-	MarkdownSectionType = cel.ObjectType("markdown.Section")
+	// MarkdownSpanType is an alias for TextSpanType (content.TextSpan).
+	MarkdownSpanType = TextSpanType
+	// MarkdownLinkType is an alias for LinkType (content.Link).
+	MarkdownLinkType = LinkType
+	// MarkdownImageType is an alias for ImageType (content.Image).
+	MarkdownImageType = ImageType
+	// MarkdownCodeBlockType is an alias for CodeBlockType (content.CodeBlock).
+	MarkdownCodeBlockType = CodeBlockType
+	// MarkdownSectionType is an alias for SectionType (content.Section).
+	MarkdownSectionType = SectionType
 )
 
-// MarkdownSpan is a half-open interval [Start, Stop) within MarkdownContent.Body.
-// Start and Stop are 0-indexed Unicode code point (rune) offsets; StartByte and StopByte are
-// UTF-8 byte offsets; Line and Column are 1-indexed rune coordinates of Start.
-type MarkdownSpan struct {
-	Start     int64 `json:"start" cel:"start"`
-	Stop      int64 `json:"stop" cel:"stop"`
-	StartByte int64 `json:"start_byte" cel:"start_byte"`
-	StopByte  int64 `json:"stop_byte" cel:"stop_byte"`
-	Line      int64 `json:"line,omitempty" cel:"line"`
-	Column    int64 `json:"column,omitempty" cel:"column"`
-}
+// Aliases to the canonical content types in ext/content.go.
+type (
+	MarkdownSpan      = TextSpan
+	MarkdownLink      = Link
+	MarkdownImage     = Image
+	MarkdownCodeBlock = CodeBlock
+	MarkdownSection   = Section
+)
 
-// MarkdownLink is a hyperlink extracted from MarkdownContent.Body.
-type MarkdownLink struct {
-	URL  string       `json:"url" cel:"url"`
-	Text string       `json:"text" cel:"text"`
-	Span MarkdownSpan `json:"span" cel:"span"`
-}
-
-// MarkdownImage is an image extracted from MarkdownContent.Body.
-type MarkdownImage struct {
-	Src   string       `json:"src" cel:"src"`
-	Alt   string       `json:"alt" cel:"alt"`
-	Title string       `json:"title,omitempty" cel:"title"`
-	Span  MarkdownSpan `json:"span" cel:"span"`
-}
-
-// MarkdownCodeBlock is a fenced or indented code block extracted from MarkdownContent.Body.
-type MarkdownCodeBlock struct {
-	ID       string       `json:"id" cel:"id"`
-	Language string       `json:"language" cel:"language"`
-	Info     string       `json:"info,omitempty" cel:"info"`
-	Span     MarkdownSpan `json:"span" cel:"span"`
-	CodeSpan MarkdownSpan `json:"code_span" cel:"code_span"`
-	Indented bool         `json:"indented,omitempty" cel:"indented"`
-}
-
-// MarkdownSection is a contiguous structural region of MarkdownContent.Body.
-type MarkdownSection struct {
-	ID    string       `json:"id" cel:"id"`
-	Kind  string       `json:"kind" cel:"kind"`
-	Title string       `json:"title,omitempty" cel:"title"`
-	Span  MarkdownSpan `json:"span" cel:"span"`
-}
-
-// MarkdownContent represents parsed Markdown content.
+// MarkdownContent represents parsed Markdown content with optional YAML frontmatter and
+// embedded Content (body, links, images, code blocks, and sections).
 type MarkdownContent struct {
-	Frontmatter map[string]any      `json:"frontmatter,omitempty" cel:"frontmatter"`
-	Body        string              `json:"body" cel:"body"`
-	Links       []MarkdownLink      `json:"links,omitempty" cel:"links"`
-	Images      []MarkdownImage     `json:"images,omitempty" cel:"images"`
-	CodeBlocks  []MarkdownCodeBlock `json:"code_blocks,omitempty" cel:"code_blocks"`
-	Sections    []MarkdownSection   `json:"sections,omitempty" cel:"sections"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty" cel:"frontmatter"`
+	Content
 }
 
 // MarkdownDocument is an alias for MarkdownContent.
@@ -190,17 +146,23 @@ func (*markdownLib) CompileOptions() []cel.EnvOption {
 			if !env.HasLibrary("cel.lib.optional") {
 				return nil, fmt.Errorf("markdown library requires the optional library")
 			}
-			p, a, _ := types.ComposeTypes(env.CELTypeProvider(), env.CELTypeAdapter(),
+			if !env.HasLibrary("cel.lib.ext.content") {
+				var err error
+				if env, err = ContentTypes()(env); err != nil {
+					return nil, err
+				}
+			}
+			p, a, err := types.ComposeTypes(env.CELTypeProvider(), env.CELTypeAdapter(),
 				types.ParseStructTags(true),
 				types.NativeTypeFor[MarkdownContent](types.NativeTypeAlias("markdown.Content"), types.ParseStructTags(true)),
-				types.NativeTypeFor[MarkdownSpan](types.NativeTypeAlias("markdown.Span"), types.ParseStructTags(true)),
-				types.NativeTypeFor[MarkdownLink](types.NativeTypeAlias("markdown.Link"), types.ParseStructTags(true)),
-				types.NativeTypeFor[MarkdownImage](types.NativeTypeAlias("markdown.Image"), types.ParseStructTags(true)),
-				types.NativeTypeFor[MarkdownCodeBlock](types.NativeTypeAlias("markdown.CodeBlock"), types.ParseStructTags(true)),
-				types.NativeTypeFor[MarkdownSection](types.NativeTypeAlias("markdown.Section"), types.ParseStructTags(true)),
 			)
+			if err != nil {
+				return nil, err
+			}
 			adapt = env.CELTypeAdapter
-			env, _ = cel.CustomTypeAdapter(a)(env)
+			if env, err = cel.CustomTypeAdapter(a)(env); err != nil {
+				return nil, err
+			}
 			return cel.CustomTypeProvider(p)(env)
 		},
 		cel.Function("markdown.parse",
@@ -244,9 +206,131 @@ func (*markdownLib) CompileOptions() []cel.EnvOption {
 	}
 }
 
-// ProgramOptions implements the cel.Library interface method.
 func (*markdownLib) ProgramOptions() []cel.ProgramOption {
 	return []cel.ProgramOption{}
+}
+
+// MarkdownExtractOption configures ExtractMarkdownBody when extracting Markdown structure from
+// a body string or embedded structured string field.
+type MarkdownExtractOption func(*mdExtractor)
+
+// MarkdownBaseIndent strips up to cols leading columns (expanding tabs to 4-column stops) from
+// each line when scanning block structure (for example, YAML literal/folded block scalars).
+func MarkdownBaseIndent(cols int) MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		if cols > 0 {
+			x.baseIndent = cols
+		}
+	}
+}
+
+// MarkdownNoIndentedCode disables CommonMark 4-space indented code block recognition.
+func MarkdownNoIndentedCode() MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		x.noIndentedCode = true
+	}
+}
+
+// MarkdownSectionID sets a fixed section ID (and fallback title) for all emitted sections.
+func MarkdownSectionID(id string) MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		x.sectionID = id
+	}
+}
+
+// MarkdownCodeBlockOffset starts code block ID numbering at offset+1 instead of 1.
+func MarkdownCodeBlockOffset(offset int) MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		if offset > 0 {
+			x.codeCount = offset
+		}
+	}
+}
+
+// MarkdownRange restricts extraction to the half-open byte range [start, stop) of the body passed
+// to ExtractMarkdownBody. Only the range is scanned, but every returned span is relative to the
+// full body (which is also returned as Content.Body), so callers extracting Markdown embedded in
+// a larger document need not rebase spans. A range that is out of bounds or does not fall on
+// UTF-8 boundaries extracts nothing.
+func MarkdownRange(start, stop int) MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		x.rangeStart, x.rangeStop, x.hasRange = start, stop, true
+	}
+}
+
+// MarkdownDetectIndent strips the indentation of the first non-blank line from every line when
+// scanning block structure, as for the content of a YAML literal or folded block scalar.
+// It takes precedence over MarkdownBaseIndent.
+func MarkdownDetectIndent() MarkdownExtractOption {
+	return func(x *mdExtractor) {
+		x.detectIndent = true
+	}
+}
+
+// ExtractMarkdownBody extracts sections, fenced/indented code blocks, links, and images from a
+// Markdown body (without splitting frontmatter). All returned spans are relative to body.
+func ExtractMarkdownBody(body string, opts ...MarkdownExtractOption) *MarkdownContent {
+	x := &mdExtractor{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(x)
+		}
+	}
+	view, offset := body, 0
+	if x.hasRange {
+		view, offset = "", 0
+		if s, e := x.rangeStart, x.rangeStop; 0 <= s && s <= e && e <= len(body) &&
+			utf8.RuneStart(byteAt(body, s)) && utf8.RuneStart(byteAt(body, e)) {
+			view, offset = body[s:e], s
+		}
+	}
+	x.extract(view, NewTextIndex(body), offset)
+	return x.content(body)
+}
+
+// byteAt returns s[i], or a rune-start byte when i == len(s).
+func byteAt(s string, i int) byte {
+	if i == len(s) {
+		return 0
+	}
+	return s[i]
+}
+
+// extractMarkdownView extracts Markdown structure from view, which occupies the bytes starting
+// at offset in the text indexed by ix and has the same length as that range (it may differ in
+// content, for example with escape sequences normalized). Spans are relative to the full text.
+func extractMarkdownView(view string, ix *TextIndex, offset int, opts ...MarkdownExtractOption) *MarkdownContent {
+	x := &mdExtractor{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(x)
+		}
+	}
+	x.extract(view, ix, offset)
+	return x.content("")
+}
+
+func (x *mdExtractor) extract(view string, ix *TextIndex, offset int) {
+	x.body, x.ix, x.offset = view, ix, offset
+	x.code, x.claimed = make([]bool, len(view)), make([]bool, len(view))
+	if x.detectIndent {
+		x.baseIndent = firstLineIndent(view)
+	}
+	x.scanBlocks()
+	x.extractInline()
+}
+
+func (x *mdExtractor) content(body string) *MarkdownContent {
+	return &MarkdownContent{
+		Frontmatter: map[string]any{},
+		Content: Content{
+			Body:       body,
+			Links:      x.links,
+			Images:     x.images,
+			CodeBlocks: x.codeBlocks,
+			Sections:   x.sections,
+		},
+	}
 }
 
 // ParseMarkdown parses raw Markdown text into a MarkdownDocument. It returns an error if raw
@@ -259,35 +343,20 @@ func ParseMarkdown(raw string) (*MarkdownDocument, error) {
 	if !utf8.ValidString(raw) {
 		return nil, errors.New("markdown parse error: input is not valid UTF-8")
 	}
-	front, body := splitMarkdownFrontmatter(raw)
-	fm := map[string]any{}
-	if front != "" {
-		parsedFM, err := parseMarkdownFrontmatterMap(front)
-		if err != nil {
-			return nil, fmt.Errorf("markdown parse error: invalid frontmatter: %w", err)
-		}
-		fm = parsedFM
+	front, body := SplitFrontmatter(raw)
+	fm, err := ParseFrontmatter(front)
+	if err != nil {
+		return nil, fmt.Errorf("markdown parse error: invalid frontmatter: %w", err)
 	}
-	ix := newMdTextIndex(body)
-	x := &mdExtractor{
-		body:    body,
-		ix:      ix,
-		code:    make([]bool, len(body)),
-		claimed: make([]bool, len(body)),
-	}
-	x.scanBlocks()
-	x.extractInline()
-	return &MarkdownDocument{
-		Frontmatter: fm,
-		Body:        body,
-		Links:       x.links,
-		Images:      x.images,
-		CodeBlocks:  x.codeBlocks,
-		Sections:    x.sections,
-	}, nil
+	doc := ExtractMarkdownBody(body)
+	doc.Frontmatter = fm
+	return doc, nil
 }
 
-func splitMarkdownFrontmatter(raw string) (front, body string) {
+// SplitFrontmatter separates a leading '---' delimited YAML frontmatter block from the body.
+// When no closing '---' delimiter is found within MaxMarkdownFrontmatterBytes, front is empty
+// and raw is returned unchanged as body.
+func SplitFrontmatter(raw string) (front, body string) {
 	rest, found := strings.CutPrefix(raw, "---\n")
 	if !found {
 		if rest, found = strings.CutPrefix(raw, "---\r\n"); !found {
@@ -310,11 +379,19 @@ func splitMarkdownFrontmatter(raw string) (front, body string) {
 	return "", raw
 }
 
-func parseMarkdownFrontmatterMap(front string) (map[string]any, error) {
-	dec := yaml.NewDecoder(strings.NewReader(front))
+// ParseFrontmatter decodes a YAML frontmatter block (as returned by SplitFrontmatter) into a map.
+// An empty or null block yields an empty map; a block that is not a YAML mapping is an error.
+//
+// The Agent Skills 'allowed-tools' field may be written as a space-separated string or as a list;
+// either form is normalized to a []string and also exposed under 'allowed_tools' so that CEL
+// policies can write frontmatter.allowed_tools.
+func ParseFrontmatter(front string) (map[string]any, error) {
 	var doc yaml.Node
-	if err := dec.Decode(&doc); err != nil {
+	if err := yaml.Unmarshal([]byte(front), &doc); err != nil {
 		return nil, err
+	}
+	if len(doc.Content) == 0 {
+		return map[string]any{}, nil
 	}
 	root := doc.Content[0]
 	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
@@ -324,61 +401,39 @@ func parseMarkdownFrontmatterMap(front string) (map[string]any, error) {
 		return nil, errors.New("frontmatter must be a YAML mapping")
 	}
 	var obj map[string]any
-	_ = root.Decode(&obj)
-	return cleanYAMLObj(obj).(map[string]any), nil
-}
-
-const mdIndexStride = 256
-
-type mdTextIndex struct {
-	text       string
-	lineBytes  []int
-	lineRunes  []int
-	cpBytes    []int
-	cpRunes    []int
-	totalRunes int
-}
-
-func newMdTextIndex(text string) *mdTextIndex {
-	ix := &mdTextIndex{text: text, lineBytes: []int{0}, lineRunes: []int{0}, cpBytes: []int{0}, cpRunes: []int{0}}
-	runes := 0
-	for i, r := range text {
-		for len(ix.cpBytes)*mdIndexStride <= i {
-			ix.cpBytes = append(ix.cpBytes, i)
-			ix.cpRunes = append(ix.cpRunes, runes)
-		}
-		runes++
-		if r == '\n' {
-			ix.lineBytes = append(ix.lineBytes, i+1)
-			ix.lineRunes = append(ix.lineRunes, runes)
-		}
+	if err := root.Decode(&obj); err != nil {
+		return nil, err
 	}
-	ix.totalRunes = runes
-	return ix
-}
-
-func (ix *mdTextIndex) lineOfByte(b int) int {
-	return sort.Search(len(ix.lineBytes), func(i int) bool { return ix.lineBytes[i] > b }) - 1
-}
-
-func (ix *mdTextIndex) runeOf(b int) (runeOffset, line, col int) {
-	k := min(b/mdIndexStride, len(ix.cpBytes)-1)
-	runeOffset = ix.cpRunes[k] + utf8.RuneCountInString(ix.text[ix.cpBytes[k]:b])
-	l := ix.lineOfByte(b)
-	return runeOffset, l + 1, runeOffset - ix.lineRunes[l] + 1
-}
-
-func (ix *mdTextIndex) spanFromBytes(start, stop int) MarkdownSpan {
-	rs, line, col := ix.runeOf(start)
-	re, _, _ := ix.runeOf(stop)
-	return MarkdownSpan{
-		Start:     int64(rs),
-		Stop:      int64(re),
-		StartByte: int64(start),
-		StopByte:  int64(stop),
-		Line:      int64(line),
-		Column:    int64(col),
+	fm, _ := cleanYAMLObj(obj).(map[string]any)
+	if fm == nil {
+		fm = map[string]any{}
 	}
+	if tools, ok := frontmatterStringList(fm["allowed-tools"]); ok {
+		fm["allowed-tools"] = tools
+		fm["allowed_tools"] = tools
+	}
+	return fm, nil
+}
+
+// frontmatterStringList accepts a space-separated string or a list of strings.
+func frontmatterStringList(v any) ([]string, bool) {
+	switch t := v.(type) {
+	case string:
+		return strings.Fields(t), true
+	case []string:
+		return t, true
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, e := range t {
+			s, ok := e.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	}
+	return nil, false
 }
 
 var (
@@ -414,15 +469,28 @@ func mdNormRefLabel(s string) string {
 }
 
 type mdExtractor struct {
-	body       string
-	ix         *mdTextIndex
-	codeCount  int
-	code       []bool
-	claimed    []bool
-	links      []MarkdownLink
-	images     []MarkdownImage
-	codeBlocks []MarkdownCodeBlock
-	sections   []MarkdownSection
+	body           string // the text being scanned
+	ix             *TextIndex
+	offset         int // byte offset of body within the text indexed by ix
+	baseIndent     int
+	detectIndent   bool
+	noIndentedCode bool
+	sectionID      string
+	codeCount      int
+	hasRange       bool
+	rangeStart     int
+	rangeStop      int
+	code           []bool
+	claimed        []bool
+	links          []Link
+	images         []Image
+	codeBlocks     []CodeBlock
+	sections       []Section
+}
+
+func (x *mdExtractor) spanFromBytes(start, stop int) TextSpan {
+	sp, _ := x.ix.SpanFromBytes(x.offset+start, x.offset+stop)
+	return sp
 }
 
 func (x *mdExtractor) scanBlocks() {
@@ -436,11 +504,18 @@ func (x *mdExtractor) scanBlocks() {
 		if end > start {
 			counts[kind]++
 			id := fmt.Sprintf("%s_%d", kind, counts[kind])
+			secTitle := title
+			if x.sectionID != "" {
+				id = x.sectionID
+				if secTitle == "" {
+					secTitle = x.sectionID
+				}
+			}
 			x.sections = append(x.sections, MarkdownSection{
 				ID:    id,
 				Kind:  kind,
-				Title: title,
-				Span:  x.ix.spanFromBytes(start, end),
+				Title: secTitle,
+				Span:  x.spanFromBytes(start, end),
 			})
 		}
 		kind, start = nextKind, end
@@ -452,7 +527,7 @@ func (x *mdExtractor) scanBlocks() {
 		cb, codeStart = c, payload
 	}
 	closeCode := func(codeEnd, blockEnd int) {
-		cb.Span, cb.CodeSpan = x.ix.spanFromBytes(start, blockEnd), x.ix.spanFromBytes(codeStart, codeEnd)
+		cb.Span, cb.CodeSpan = x.spanFromBytes(start, blockEnd), x.spanFromBytes(codeStart, codeEnd)
 		x.codeBlocks = append(x.codeBlocks, cb)
 		mdMark(x.code, start, blockEnd)
 		fence, indented = "", false
@@ -464,9 +539,12 @@ func (x *mdExtractor) scanBlocks() {
 			end = off + i + 1
 		}
 		line := strings.TrimRight(x.body[off:end], "\r\n")
+		if x.baseIndent > 0 {
+			line = mdStripIndent(line, x.baseIndent)
+		}
 		trimmed := strings.TrimLeft(line, " ")
 		indent := len(line) - len(trimmed)
-		blank, width := strings.TrimSpace(line) == "", mdIndentWidth(line)
+		blank, width := strings.TrimSpace(line) == "", indentWidth(line)
 		if indented {
 			if blank || width >= 4 {
 				if !blank {
@@ -484,7 +562,7 @@ func (x *mdExtractor) scanBlocks() {
 				closeCode(off, end)
 				lineBreaks = true
 			}
-		case !blank && width >= 4 && canIndent && !inList:
+		case !blank && width >= 4 && canIndent && !inList && !x.noIndentedCode:
 			openCode(off, off, MarkdownCodeBlock{Indented: true})
 			indented, indentEnd = true, end
 		case indent <= 3 && (strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")):
@@ -593,7 +671,7 @@ func (x *mdExtractor) extractInline() {
 			}
 			x.addLink(m, url, alt)
 			x.addImage(m[2:4], src, alt, imgTitle)
-			if mdIsImageURL(url) && url != src {
+			if IsImageURL(url) && url != src {
 				x.addImage(m, url, alt, outerTitle)
 			}
 		}
@@ -605,7 +683,7 @@ func (x *mdExtractor) extractInline() {
 				x.addImage(m, url, text, title)
 			} else {
 				x.addLink(m, url, text)
-				if mdIsImageURL(url) {
+				if IsImageURL(url) {
 					x.addImage(m, url, text, title)
 				}
 			}
@@ -620,7 +698,7 @@ func (x *mdExtractor) extractInline() {
 		if tag := body[m[0]:m[1]]; x.claim(m, false) {
 			href := mdAttr(mdHrefRE, tag)
 			x.addLink(m, href, "")
-			if mdIsImageURL(href) {
+			if IsImageURL(href) {
 				x.addImage(m, href, mdAttr(mdAltRE, tag), mdAttr(mdTitleRE, tag))
 			}
 		}
@@ -649,7 +727,7 @@ func (x *mdExtractor) extractInline() {
 			x.addImage(m, def.url, text, def.title)
 		} else {
 			x.addLink(m, def.url, text)
-			if mdIsImageURL(def.url) {
+			if IsImageURL(def.url) {
 				x.addImage(m, def.url, text, def.title)
 			}
 		}
@@ -667,7 +745,7 @@ func (x *mdExtractor) extractInline() {
 				x.addImage(m, def.url, text, def.title)
 			} else {
 				x.addLink(m, def.url, text)
-				if mdIsImageURL(def.url) {
+				if IsImageURL(def.url) {
 					x.addImage(m, def.url, text, def.title)
 				}
 			}
@@ -676,7 +754,7 @@ func (x *mdExtractor) extractInline() {
 	for _, d := range refDefs {
 		if !d.used {
 			x.addLink(d.span, d.url, d.label)
-			if mdIsImageURL(d.url) {
+			if IsImageURL(d.url) {
 				x.addImage(d.span, d.url, d.label, d.title)
 			}
 		}
@@ -685,7 +763,7 @@ func (x *mdExtractor) extractInline() {
 		if x.claim(m, false) {
 			url := body[m[2]:m[3]]
 			x.addLink(m, url, "")
-			if mdIsImageURL(url) {
+			if IsImageURL(url) {
 				x.addImage(m, url, "", "")
 			}
 		}
@@ -695,7 +773,7 @@ func (x *mdExtractor) extractInline() {
 		if x.claim(m, true) {
 			url := body[m[0]:m[1]]
 			x.addLink(m, url, "")
-			if mdIsImageURL(url) {
+			if IsImageURL(url) {
 				x.addImage(m, url, "", "")
 			}
 		}
@@ -713,11 +791,11 @@ func (x *mdExtractor) claim(m []int, inCode bool) bool {
 }
 
 func (x *mdExtractor) addLink(m []int, url, text string) {
-	x.links = append(x.links, MarkdownLink{URL: url, Text: text, Span: x.ix.spanFromBytes(m[0], m[1])})
+	x.links = append(x.links, MarkdownLink{URL: url, Text: text, Span: x.spanFromBytes(m[0], m[1])})
 }
 
 func (x *mdExtractor) addImage(m []int, src, alt, title string) {
-	x.images = append(x.images, MarkdownImage{Src: src, Alt: alt, Title: title, Span: x.ix.spanFromBytes(m[0], m[1])})
+	x.images = append(x.images, MarkdownImage{Src: src, Alt: alt, Title: title, Span: x.spanFromBytes(m[0], m[1])})
 }
 
 func mdMark(mask []bool, start, stop int) {
@@ -726,7 +804,7 @@ func mdMark(mask []bool, start, stop int) {
 	}
 }
 
-func mdIndentWidth(line string) int {
+func indentWidth(line string) int {
 	w := 0
 	for _, r := range line {
 		switch r {
@@ -741,23 +819,32 @@ func mdIndentWidth(line string) int {
 	return w
 }
 
-func mdIsImageURL(u string) bool {
-	lower := strings.ToLower(strings.TrimSpace(u))
-	if strings.HasPrefix(lower, "data:image/") {
-		return true
+func mdStripIndent(line string, maxCols int) string {
+	w := 0
+	for i, r := range line {
+		if w >= maxCols {
+			return line[i:]
+		}
+		switch r {
+		case ' ':
+			w++
+		case '\t':
+			w += 4 - w%4
+		default:
+			return line[i:]
+		}
 	}
-	if i := strings.IndexAny(lower, "?#"); i >= 0 {
-		lower = lower[:i]
+	return ""
+}
+
+// firstLineIndent returns the indentation width of the first non-blank line of s.
+func firstLineIndent(s string) int {
+	for line := range strings.SplitSeq(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			return indentWidth(line)
+		}
 	}
-	dot := strings.LastIndexByte(lower, '.')
-	if dot <= 0 {
-		return false
-	}
-	switch lower[dot:] {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif", ".tiff", ".tif", ".apng", ".jfif":
-		return true
-	}
-	return false
+	return 0
 }
 
 func mdGroup(s string, m []int, n int) string {

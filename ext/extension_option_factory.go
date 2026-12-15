@@ -120,6 +120,12 @@ func initExtFactories() {
 			}
 			return Regex(RegexVersion(version)), nil
 		},
+		"cel.lib.ext.content": func(version uint32, ext *env.Extension) (cel.EnvOption, error) {
+			if err := validateAllowedConfigKeys(ext); err != nil {
+				return nil, err
+			}
+			return ContentTypes(ContentVersion(version)), nil
+		},
 		"cel.lib.ext.markdown": func(version uint32, ext *env.Extension) (cel.EnvOption, error) {
 			if err := validateAllowedConfigKeys(ext); err != nil {
 				return nil, err
@@ -138,6 +144,7 @@ func initExtFactories() {
 		"strings":                "cel.lib.ext.strings",
 		"two-var-comprehensions": "cel.lib.ext.comprev2",
 		"regex":                  "cel.lib.ext.regex",
+		"content":                "cel.lib.ext.content",
 		"markdown":               "cel.lib.ext.markdown",
 	}
 }
