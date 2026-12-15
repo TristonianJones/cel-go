@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"cel.dev/cel-go/cel/typeenv"
 	"cel.dev/cel-go/checker"
@@ -172,7 +173,10 @@ type Env struct {
 	sharedDispatcher interpreter.Dispatcher
 	dispOnce         sync.Once
 	hasAsync         bool
-	dispErr          error
+
+	// planner caches the runtime environment which plans the env's programs.
+	planner atomic.Pointer[plannerRuntime]
+	dispErr error
 
 	// Internal parser representation
 	prsr     *parser.Parser

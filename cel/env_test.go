@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 
+	"cel.dev/cel-go/cel/runtime"
 	"cel.dev/cel-go/cel/typeenv"
 	"cel.dev/cel-go/common"
 	"cel.dev/cel-go/common/ast"
@@ -1518,6 +1519,107 @@ func TestExtendTypesCopyOnWrite(t *testing.T) {
 	}
 	if _, err := base.Extend(Types(123)); err == nil {
 		t.Error("Extend(Types(123)) succeeded, wanted error")
+	}
+}
+
+func TestJSONFieldNamesDisabledInExtendedEnv(t *testing.T) {
+	parent, err := NewEnv(
+		Types(&proto3pb.TestAllTypes{}),
+		Variable("msg", ObjectType("google.expr.proto3.test.TestAllTypes")),
+		JSONFieldNames(true),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	ast, iss := parent.Compile("msg.singleInt64")
+	if iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	if _, err := parent.Program(ast); err != nil {
+		t.Fatalf("Program() failed: %v", err)
+	}
+	// An extended env which disables JSON field names must not plan an AST which uses them.
+	child, err := parent.Extend(JSONFieldNames(false))
+	if err != nil {
+		t.Fatalf("Extend(JSONFieldNames(false)) failed: %v", err)
+	}
+	if _, err := child.Program(ast); err == nil || !strings.Contains(err.Error(), "json_name") {
+		t.Errorf("Program() in an env with JSONFieldNames(false) got %v, wanted a json_name error", err)
+	}
+}
+
+func TestPlanProgramRuntimeError(t *testing.T) {
+	env, err := NewEnv()
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	ast, iss := env.Compile("1 + 1")
+	if iss.Err() != nil {
+		t.Fatalf("Compile() failed: %v", iss.Err())
+	}
+	wantErr := errors.New("runtime failure")
+	failing := func(...runtime.EnvOption) (*runtime.Env, error) { return nil, wantErr }
+	if _, err := planProgram(env, ast.NativeRep(), failing, nil); !errors.Is(err, wantErr) {
+		t.Errorf("planProgram() got %v, wanted %v", err, wantErr)
+	}
+}
+
+func TestPlannerRuntimeCached(t *testing.T) {
+	env, err := NewEnv(Types(&proto3pb.TestAllTypes{}))
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	planner := func() *runtime.Env {
+		t.Helper()
+		rt, err := env.plannerRuntime(runtime.NewCustomEnv)
+		if err != nil {
+			t.Fatalf("plannerRuntime() failed: %v", err)
+		}
+		return rt
+	}
+	first := planner()
+	if planner() != first {
+		t.Error("plannerRuntime() was not reused by a second call")
+	}
+	if first.TypeEnv() != env.TypeEnv() {
+		t.Error("plannerRuntime() did not share the env's sealed type environment")
+	}
+	// A container assigned to the Env after it was configured re-creates the runtime.
+	cont, err := env.Container.Extend(containers.Name("google.expr.proto3.test"))
+	if err != nil {
+		t.Fatalf("Container.Extend() failed: %v", err)
+	}
+	env.Container = cont
+	assigned := planner()
+	if assigned == first || assigned.TypeEnv().Container() != cont {
+		t.Error("plannerRuntime() did not plan within the assigned container")
+	}
+	if planner() != assigned {
+		t.Error("plannerRuntime() was not reused after the container was assigned")
+	}
+}
+
+func TestProgramUsesAssignedContainer(t *testing.T) {
+	env, err := NewEnv(Types(&proto3pb.TestAllTypes{}))
+	if err != nil {
+		t.Fatalf("NewEnv() failed: %v", err)
+	}
+	// A container assigned directly to the Env after it was configured is used for planning.
+	cont, err := env.Container.Extend(containers.Name("google.expr.proto3.test"))
+	if err != nil {
+		t.Fatalf("Container.Extend() failed: %v", err)
+	}
+	env.Container = cont
+	parsed, iss := env.Parse("TestAllTypes{single_int64: 1}.single_int64")
+	if iss.Err() != nil {
+		t.Fatalf("Parse() failed: %v", iss.Err())
+	}
+	prg, err := env.Program(parsed)
+	if err != nil {
+		t.Fatalf("Program() failed: %v", err)
+	}
+	if out, _, err := prg.Eval(NoVars()); err != nil || out != types.Int(1) {
+		t.Errorf("Eval() got (%v, %v), wanted (1, nil)", out, err)
 	}
 }
 

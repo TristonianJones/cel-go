@@ -30,6 +30,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//cel/async:go_default_library",
+        "//cel/runtime:go_default_library",
         "//cel/typeenv:go_default_library",
         "//checker:go_default_library",
         "//checker/decls:go_default_library",

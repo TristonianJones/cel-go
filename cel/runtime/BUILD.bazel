@@ -21,6 +21,7 @@ go_library(
         "//common/functions:go_default_library",
         "//common/operators:go_default_library",
         "//common/overloads:go_default_library",
+        "//common/stdlib/bindings:go_default_library",
         "//common/types:go_default_library",
         "//common/types/ref:go_default_library",
         "//interpreter:go_default_library",
@@ -35,6 +36,7 @@ go_test(
         "cost_test.go",
         "env_test.go",
         "program_test.go",
+        "standalone_test.go",
     ],
     embed = [":go_default_library"],
     deps = [
