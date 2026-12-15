@@ -328,7 +328,7 @@ func (t *NativeType) FindFieldType(fieldName string) (*FieldType, bool) {
 	if !found {
 		return nil, false
 	}
-	celType, ok := convertToCelType(refField.Type)
+	celType, ok := t.convertToCelType(refField.Type)
 	if !ok {
 		return nil, false
 	}
@@ -1621,7 +1621,7 @@ func isSupportedType(refType reflect.Type) bool {
 	return true
 }
 
-func convertToCelType(refType reflect.Type) (*Type, bool) {
+func (t *NativeType) convertToCelType(refType reflect.Type) (*Type, bool) {
 	switch refType.Kind() {
 	case reflect.Bool:
 		return BoolType, true
@@ -1641,17 +1641,17 @@ func convertToCelType(refType reflect.Type) (*Type, bool) {
 		if refElem.Kind() == reflect.Uint8 {
 			return BytesType, true
 		}
-		elemType, ok := convertToCelType(refElem)
+		elemType, ok := t.convertToCelType(refElem)
 		if !ok {
 			return nil, false
 		}
 		return NewListType(elemType), true
 	case reflect.Map:
-		keyType, ok := convertToCelType(refType.Key())
+		keyType, ok := t.convertToCelType(refType.Key())
 		if !ok {
 			return nil, false
 		}
-		elemType, ok := convertToCelType(refType.Elem())
+		elemType, ok := t.convertToCelType(refType.Elem())
 		if !ok {
 			return nil, false
 		}
@@ -1664,6 +1664,13 @@ func convertToCelType(refType reflect.Type) (*Type, bool) {
 			emptyCelVal := reflect.New(refType).Elem().Interface().(ref.Val)
 			return maybeForeignType(emptyCelVal.Type()), true
 		}
+		if reg, ok := t.adapter.(*Registry); ok {
+			if st, found := reg.findStructDescriptorByReflectType(refType); found {
+				if rt, ok := st.(ref.Type); ok {
+					return NewObjectType(rt.TypeName()), true
+				}
+			}
+		}
 		return NewObjectType(getNativeTypeName(refType, "")), true
 	case reflect.Pointer:
 		if refType.Implements(refValType) {
@@ -1674,7 +1681,7 @@ func convertToCelType(refType reflect.Type) (*Type, bool) {
 			pbMsg := reflect.New(refType.Elem()).Interface().(protoreflect.ProtoMessage)
 			return NewObjectType(string(pbMsg.ProtoReflect().Descriptor().FullName())), true
 		}
-		return convertToCelType(refType.Elem())
+		return t.convertToCelType(refType.Elem())
 	case reflect.Interface:
 		return DynType, true
 	}
