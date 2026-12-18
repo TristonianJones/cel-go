@@ -63,9 +63,10 @@ type NativeTypesFieldNameHandler = func(field reflect.StructField) string
 
 // NativeTypeOptions holds options for native types.
 type NativeTypeOptions struct {
-	fieldNameHandler NativeTypesFieldNameHandler
-	typeName         string
-	adapter          Adapter
+	fieldNameHandler    NativeTypesFieldNameHandler
+	fieldNameHandlerSet bool
+	typeName            string
+	adapter             Adapter
 }
 
 // NativeTypeOption is a functional option for configuring handling of native types.
@@ -158,6 +159,7 @@ func ParseStructTag(tag string) NativeTypeOption {
 func ParseStructField(handler NativeTypesFieldNameHandler) NativeTypeOption {
 	return func(opts *NativeTypeOptions) error {
 		opts.fieldNameHandler = handler
+		opts.fieldNameHandlerSet = true
 		return nil
 	}
 }
@@ -211,7 +213,7 @@ func (t *NativeType) Clone(opts ...NativeTypeOption) (*NativeType, error) {
 			return nil, err
 		}
 	}
-	if tpOptions.fieldNameHandler == nil {
+	if !tpOptions.fieldNameHandlerSet {
 		return &NativeType{
 			typeName:     tpOptions.typeName,
 			refType:      t.refType,

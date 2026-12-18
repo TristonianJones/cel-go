@@ -5126,3 +5126,48 @@ func TestNativeTypeAliasJSONFieldType(t *testing.T) {
 		t.Errorf("Adapt(nil).JSONFieldType(\"child_item\") = (%v, %v), want (custom.Inner, true)", ft, found)
 	}
 }
+
+func TestNativeTypeCloneClearsFieldNameHandler(t *testing.T) {
+	type sample struct {
+		Name string `cel:"custom_name"`
+	}
+	reg, err := types.NewRegistry(types.NativeTypeFor[sample](types.ParseStructTags(true)))
+	if err != nil {
+		t.Fatalf("NewRegistry() failed: %v", err)
+	}
+	nt, ok := reg.NativeToValue(&sample{}).Type().(*types.NativeType)
+	if !ok {
+		t.Fatalf("Type() = %T, want *types.NativeType", reg.NativeToValue(&sample{}).Type())
+	}
+	if got := nt.FieldNames(); !reflect.DeepEqual(got, []string{"custom_name"}) {
+		t.Fatalf("initial FieldNames() = %v, want [custom_name]", got)
+	}
+
+	// Cloning without a field-name option preserves the existing handler.
+	aliased, err := nt.Clone(types.NativeTypeAlias("custom.Sample"))
+	if err != nil {
+		t.Fatalf("Clone(NativeTypeAlias) failed: %v", err)
+	}
+	if got := aliased.FieldNames(); !reflect.DeepEqual(got, []string{"custom_name"}) {
+		t.Errorf("aliased FieldNames() = %v, want [custom_name]", got)
+	}
+
+	// Cloning with ParseStructTags(false) or ParseStructField(nil) clears the handler.
+	for _, tc := range []struct {
+		name string
+		opt  types.NativeTypeOption
+	}{
+		{name: "ParseStructTags(false)", opt: types.ParseStructTags(false)},
+		{name: "ParseStructField(nil)", opt: types.ParseStructField(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleared, err := nt.Clone(tc.opt)
+			if err != nil {
+				t.Fatalf("Clone(%s) failed: %v", tc.name, err)
+			}
+			if got := cleared.FieldNames(); !reflect.DeepEqual(got, []string{"Name"}) {
+				t.Errorf("cleared FieldNames() = %v, want [Name]", got)
+			}
+		})
+	}
+}
