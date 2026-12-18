@@ -5126,3 +5126,104 @@ func TestNativeTypeAliasJSONFieldType(t *testing.T) {
 		t.Errorf("Adapt(nil).JSONFieldType(\"child_item\") = (%v, %v), want (custom.Inner, true)", ft, found)
 	}
 }
+
+type nativeTimeEmbedded struct {
+	Promoted time.Time `cel:"promoted" json:"promoted,omitempty"`
+}
+
+type nativeTimeHolder struct {
+	*nativeTimeEmbedded
+	When time.Time `cel:"when" json:"when,omitempty"`
+}
+
+func TestNativeTimeIsZeroWithNonUTCLocation(t *testing.T) {
+	loc := time.FixedZone("UTC+2", 2*3600)
+	zeroInLoc := time.Time{}.In(loc)
+	nonZero := time.Unix(1700000000, 0).In(loc)
+
+	env, err := cel.NewEnv(
+		ext.NativeTypes(ext.ParseStructTags(true), reflect.TypeFor[nativeTimeHolder]()),
+		cel.Variable("x", cel.ObjectType("types_test.nativeTimeHolder")),
+	)
+	if err != nil {
+		t.Fatalf("cel.NewEnv() failed: %v", err)
+	}
+	compile := func(expr string) cel.Program {
+		t.Helper()
+		ast, iss := env.Compile(expr)
+		if iss.Err() != nil {
+			t.Fatalf("Compile(%q) failed: %v", expr, iss.Err())
+		}
+		prg, err := env.Program(ast)
+		if err != nil {
+			t.Fatalf("Program(%q) failed: %v", expr, err)
+		}
+		return prg
+	}
+	hasWhen := compile(`has(x.when)`)
+	hasPromoted := compile(`has(x.promoted)`)
+
+	cases := []struct {
+		name         string
+		val          nativeTimeHolder
+		wantZero     bool
+		wantWhen     bool
+		wantPromoted bool
+	}{
+		{
+			name:     "zero_in_non_utc_location",
+			val:      nativeTimeHolder{When: zeroInLoc, nativeTimeEmbedded: &nativeTimeEmbedded{Promoted: zeroInLoc}},
+			wantZero: true,
+		},
+		{
+			name:         "non_zero_in_non_utc_location",
+			val:          nativeTimeHolder{When: nonZero, nativeTimeEmbedded: &nativeTimeEmbedded{Promoted: nonZero}},
+			wantZero:     false,
+			wantWhen:     true,
+			wantPromoted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rv := env.CELTypeAdapter().NativeToValue(&tc.val)
+			if got := rv.(traits.Zeroer).IsZeroValue(); got != tc.wantZero {
+				t.Errorf("IsZeroValue() = %v, want %v", got, tc.wantZero)
+			}
+			if got := rv.(traits.FieldTester).IsSet(types.String("when")); got != types.Bool(tc.wantWhen) {
+				t.Errorf("IsSet(when) = %v, want %v", got, tc.wantWhen)
+			}
+			if got := rv.(traits.FieldTester).IsSet(types.String("promoted")); got != types.Bool(tc.wantPromoted) {
+				t.Errorf("IsSet(promoted) = %v, want %v", got, tc.wantPromoted)
+			}
+			// Check both pointer and value inputs (and promoted embedded-pointer fallback).
+			for _, in := range []any{&tc.val, tc.val} {
+				vars := map[string]any{"x": in}
+				if out, _, err := hasWhen.Eval(vars); err != nil || out != types.Bool(tc.wantWhen) {
+					t.Errorf("has(x.when) (%T) = (%v, %v), want %v", in, out, err, tc.wantWhen)
+				}
+				if out, _, err := hasPromoted.Eval(vars); err != nil || out != types.Bool(tc.wantPromoted) {
+					t.Errorf("has(x.promoted) (%T) = (%v, %v), want %v", in, out, err, tc.wantPromoted)
+				}
+			}
+			// Also verify makeFieldTester's non-fast-path fallback via a wrapped ref.Val.
+			ft, ok := env.CELTypeProvider().FindStructFieldType("types_test.nativeTimeHolder", "when")
+			if !ok {
+				t.Fatal("FindStructFieldType(when) not found")
+			}
+			if got := ft.IsSet(rv); got != tc.wantWhen {
+				t.Errorf("FieldType.IsSet(ref.Val) = %v, want %v", got, tc.wantWhen)
+			}
+			jsonVal, err := rv.ConvertToNative(reflect.TypeFor[*structpb.Value]())
+			if err != nil {
+				t.Fatalf("ConvertToNative(*structpb.Value) failed: %v", err)
+			}
+			fields := jsonVal.(*structpb.Value).GetStructValue().GetFields()
+			if _, ok := fields["when"]; ok != tc.wantWhen {
+				t.Errorf("JSON has when = %v, want %v", ok, tc.wantWhen)
+			}
+			if _, ok := fields["promoted"]; ok != tc.wantPromoted {
+				t.Errorf("JSON has promoted = %v, want %v", ok, tc.wantPromoted)
+			}
+		})
+	}
+}

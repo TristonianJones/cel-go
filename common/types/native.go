@@ -440,7 +440,7 @@ func (o *nativeObj) JSONFields() iter.Seq2[string, ref.Val] {
 			if !fieldValue.IsValid() {
 				continue
 			}
-			if fieldValue.IsZero() {
+			if isZeroReflectValue(fieldValue) {
 				if !jf.hasTag || jf.omitEmpty || fieldValue.Kind() == reflect.Pointer || fieldValue.Kind() == reflect.Slice || fieldValue.Kind() == reflect.Map || fieldValue.Kind() == reflect.Interface {
 					continue
 				}
@@ -589,7 +589,7 @@ func (o *nativeObj) Equal(other ref.Val) ref.Val {
 // considered.
 func (o *nativeObj) IsZeroValue() bool {
 	for _, field := range o.valType.fieldsByName {
-		if !safeGetFieldByIndex(o.refValue, field.Index).IsZero() {
+		if !isZeroReflectValue(safeGetFieldByIndex(o.refValue, field.Index)) {
 			return false
 		}
 	}
@@ -601,7 +601,19 @@ func (o *nativeObj) IsSet(field ref.Val) ref.Val {
 	if refErr != nil {
 		return refErr
 	}
-	return Bool(refField.IsValid() && !refField.IsZero())
+	return Bool(!isZeroReflectValue(refField))
+}
+
+// isZeroReflectValue reports whether v is invalid or zero, using time.Time.IsZero for time.Time
+// values so a zero instant with a non-nil Location matches makeFieldTester's fast path.
+func isZeroReflectValue(v reflect.Value) bool {
+	if !v.IsValid() || v.IsZero() {
+		return true
+	}
+	if v.Type() == timestampType && v.CanInterface() {
+		return v.Interface().(time.Time).IsZero()
+	}
+	return false
 }
 
 func (o *nativeObj) Get(field ref.Val) ref.Val {
@@ -1103,7 +1115,7 @@ func (t *NativeType) makeFieldTester(refField reflect.StructField) func(obj any)
 					}
 					refVal := unwrapStruct(obj)
 					refFieldVal := safeGetFieldByIndex(refVal, refField.Index)
-					return refFieldVal.IsValid() && !refFieldVal.IsZero()
+					return !isZeroReflectValue(refFieldVal)
 				}
 			}
 			return func(obj any) bool {
@@ -1119,7 +1131,7 @@ func (t *NativeType) makeFieldTester(refField reflect.StructField) func(obj any)
 	return func(obj any) bool {
 		refVal := unwrapStruct(obj)
 		refFieldVal := safeGetFieldByIndex(refVal, refField.Index)
-		return refFieldVal.IsValid() && !refFieldVal.IsZero()
+		return !isZeroReflectValue(refFieldVal)
 	}
 }
 
